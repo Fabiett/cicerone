@@ -222,6 +222,22 @@ pub async fn handle_admin_command(
             )
             .await?;
         }
+        "restart" | "reboot" => {
+            let who = msg
+                .from
+                .as_ref()
+                .map(crate::bot::handlers::format_user_display)
+                .unwrap_or_else(|| "Admin".to_string());
+            send_html_reply(
+                bot,
+                msg.chat.id,
+                Some(msg.id),
+                "🔄 <b>Restarting Cicerone…</b>\n<i>Shutting down gracefully; systemd/Podman will bring the bot back online in ~5 seconds.</i>",
+                None,
+            )
+            .await?;
+            state.request_shutdown(format!("Admin restart requested by {who}"));
+        }
         "broadcast" => {
             if rest.is_empty() {
                 send_html_reply(
@@ -318,6 +334,7 @@ pub async fn handle_admin_command(
                         • <code>/admin wipe &lt;chat_id&gt;</code> — Wipe buffer for one chat\n\
                         • <code>/admin stopall</code> — Stop all active <code>/chat</code> sessions\n\
                         • <code>/admin unwatchall</code> — Disable <code>/watch</code> in all groups\n\
+                        • <code>/admin restart</code> — Gracefully restart the bot container\n\
                         • <code>/admin broadcast &lt;msg&gt;</code> — Announce to all tracked groups\n\
                         • <code>/admin notify &lt;id&gt; &lt;msg&gt;</code> — Send a direct message to one chat/user";
             send_html_reply(bot, msg.chat.id, Some(msg.id), help, None).await?;
@@ -437,6 +454,41 @@ pub async fn handle_admin_callback(
                 .parse_mode(ParseMode::Html)
                 .reply_markup(admin_panel_keyboard())
                 .await;
+        }
+        "adm:restart" => {
+            let _ = bot
+                .answer_callback_query(q.id)
+                .text("Confirm restart?")
+                .await;
+            let confirm_kb = InlineKeyboardMarkup::new(vec![vec![
+                InlineKeyboardButton::callback("⚠️ Confirm Restart", "adm:restart_confirm"),
+                InlineKeyboardButton::callback("✖ Cancel", "adm:panel"),
+            ]]);
+            let _ = bot
+                .edit_message_text(
+                    chat_id,
+                    msg_id,
+                    "⚠️ <b>Confirm Bot Restart</b>\nCicerone will shut down gracefully and restart via systemd/Podman (~5s downtime).",
+                )
+                .parse_mode(ParseMode::Html)
+                .reply_markup(confirm_kb)
+                .await;
+        }
+        "adm:restart_confirm" => {
+            let who = crate::bot::handlers::format_user_display(&q.from);
+            let _ = bot
+                .answer_callback_query(q.id)
+                .text("Restarting Cicerone…")
+                .await;
+            let _ = bot
+                .edit_message_text(
+                    chat_id,
+                    msg_id,
+                    "🔄 <b>Restarting Cicerone…</b>\n<i>Shutting down gracefully; systemd/Podman will bring the bot back online in ~5 seconds.</i>",
+                )
+                .parse_mode(ParseMode::Html)
+                .await;
+            state.request_shutdown(format!("Admin restart requested by {who}"));
         }
         _ => {
             let _ = bot.answer_callback_query(q.id).await;
@@ -690,6 +742,10 @@ fn admin_panel_keyboard() -> InlineKeyboardMarkup {
             InlineKeyboardButton::callback("🛑 Stop All /chat", "adm:stopall"),
             InlineKeyboardButton::callback("👁 Disable All /watch", "adm:unwatchall"),
         ],
+        vec![InlineKeyboardButton::callback(
+            "🔁 Restart Bot",
+            "adm:restart",
+        )],
     ])
 }
 

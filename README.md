@@ -29,7 +29,7 @@ flowchart LR
 ## Features
 
 - **Direct DM, Inline Mode & Group Mediation**:
-  - **Inline Bot (`@gif`-style)**: Type `@<bot_username> <question>` in **any** Telegram chat (even where Cicerone isn't a member) to pick from instant persona/debate cards (zero tokens burned while typing!) — Cicerone fills the chosen card in place with formatted HTML.
+  - **Inline Bot (`@gif`-style)**: Type `@<bot_username> <prompt>` in **any** Telegram chat (even where Cicerone isn't a member) — after a 1.2s debounce, a single compact card appears and streams the formatted HTML response live in place, driven directly by your prompt (and capturing `reply_to_message` in groups where Cicerone is a member).
   - **One-shot `/ask`** (or `@mention`) gives a single clean answer without trapping you in an ongoing loop.
   - **Continuous `/chat`** starts a persistent multi-turn conversation (in DM or groups) until explicitly stopped with `/stop` (or `/chat off` / tapping **Stop Chat**).
   - **Live Token Streaming**: Streams LLM tokens via SSE across Gemini, OpenAI/OpenRouter/compat, and Anthropic, updating Telegram messages in place with throttled HTML edits (including Inline Mode) and clean overflow chunking.
@@ -91,7 +91,7 @@ flowchart LR
 | `/forget` | DM & Group | No | Wipes buffered message history for the current chat |
 | `/ignoreme` | DM & Group | No | Toggles opt-out of message buffering & purges your messages |
 | `/myid` | DM & Group | No | Displays your numeric Telegram user ID and current chat ID |
-| `/admin [subcmd]` | DM & Group | Admin | Interactive admin panel, users/chats list, prune, wipe, stopall, broadcast |
+| `/admin [subcmd]` | DM & Group | Admin | Interactive admin panel, errors, users/chats, prune, wipe, stopall, restart, broadcast |
 
 ---
 
@@ -103,7 +103,7 @@ flowchart LR
    - If the bot was already in a group before disabling Privacy Mode, remove and re-add it so Telegram applies the change.
 3. **Enable Inline Mode (`@gif`-style)** so you can invoke `@<bot_username> <question>` from any chat:
    - In `@BotFather`: `/setinline` → select your bot → set a placeholder (e.g. `Ask Cicerone anything...`).
-   - For automatic instant generation upon tapping a card, also run `/setinlinefeedback` → select your bot → **`100%`**. *(Even without inline feedback enabled, each posted card includes a one-tap `✨ Generate Answer` fallback button.)*
+   - Run `/setinlinefeedback` → select your bot → **`100%`** (required so Telegram notifies Cicerone to stream the answer into the chosen inline message).
 
 ---
 

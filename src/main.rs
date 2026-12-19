@@ -39,6 +39,7 @@ async fn main() -> Result<()> {
         started_at,
     });
     let dashboard_bind = config.dashboard_bind;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(None);
 
     let app_state = Arc::new(AppState {
         config: config.clone(),
@@ -47,6 +48,7 @@ async fn main() -> Result<()> {
         rate_limiter,
         inline_cache: InlineCache::new(),
         context_cache: ContextConsentCache::new(),
+        shutdown_tx,
         bot_username,
         bot_id,
         started_at,
@@ -74,8 +76,8 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Run Telegram long-polling bot (blocks until Ctrl+C / SIGTERM)
-    run_bot(bot, app_state).await;
+    // Run Telegram long-polling bot (blocks until SIGTERM / SIGINT / admin restart)
+    run_bot(bot, app_state, shutdown_rx).await;
     Ok(())
 }
 

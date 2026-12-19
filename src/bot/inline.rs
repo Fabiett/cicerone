@@ -4,7 +4,7 @@ use crate::db::{DecryptedApiKey, NewErrorLog, NewUsageRecord, UserRecord};
 use crate::format::{escape_html, markdown_to_telegram_html};
 use crate::llm::{pricing, ChatTurn, LlmRequest, Provider, Role};
 use crate::personas::{build_system_prompt, parse_inline_overrides, Persona, Tone};
-use crate::prompts::{DIRECTIVE_INLINE_ASK, DIRECTIVE_INLINE_DEBATE};
+use crate::prompts::DIRECTIVE_INLINE_ASK;
 use rand::RngCore;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,8 +20,8 @@ use tokio::sync::{Mutex, Notify};
 
 #[derive(Debug, Clone)]
 pub struct PendingInlineQuery {
-    pub owner_uid: i64,
     pub query: String,
+    pub persona_override: Option<Persona>,
     pub tone: Tone,
     pub created_at: Instant,
 }
@@ -137,14 +137,18 @@ impl InlineCache {
     }
 
     /// Stores a short-lived pending inline query and returns an 8-char hex token.
-    pub async fn store(&self, owner_uid: i64, query: String, tone: Tone) -> String {
+    pub async fn store(
+        &self,
+        query: String,
+        persona_override: Option<Persona>,
+        tone: Tone,
+    ) -> String {
         let mut bytes = [0u8; 4];
         rand::thread_rng().fill_bytes(&mut bytes);
         let token = hex::encode(bytes);
         let now = Instant::now();
 
         let mut map = self.pending.lock().await;
-        // Evict stale entries (> 15 min) or keep map bounded
         if map.len() > 256 {
             map.retain(|_, v| now.duration_since(v.created_at) < Duration::from_secs(900));
         }
@@ -154,8 +158,8 @@ impl InlineCache {
         map.insert(
             token.clone(),
             PendingInlineQuery {
-                owner_uid,
                 query,
+                persona_override,
                 tone,
                 created_at: now,
             },
@@ -168,8 +172,7 @@ impl InlineCache {
         map.get(token).cloned()
     }
 
-    /// Atomically claims an `inline_message_id` so ChosenInlineResult and button fallback
-    /// never execute duplicate LLM calls for the same inline message.
+    /// Atomically claims an `inline_message_id` so duplicate deliveries never double-bill.
     pub async fn claim_inline_message(&self, inline_message_id: &str) -> bool {
         let now = Instant::now();
         let mut map = self.claimed.lock().await;
@@ -183,107 +186,6 @@ impl InlineCache {
         true
     }
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InlineModeKind {
-    Ask,
-    Debate,
-}
-
-impl InlineModeKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Ask => "ask",
-            Self::Debate => "debate",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "ask" => Some(Self::Ask),
-            "debate" => Some(Self::Debate),
-            _ => None,
-        }
-    }
-}
-
-/// Encodes `{token}:{persona_key}:{mode}` (<= 32 bytes).
-pub fn encode_inline_id(token: &str, persona_key: &str, mode: InlineModeKind) -> String {
-    format!("{token}:{persona_key}:{}", mode.as_str())
-}
-
-/// Decodes `{token}:{persona_key}:{mode}` (with optional `in:` callback prefix).
-pub fn decode_inline_id(raw: &str) -> Option<(String, String, InlineModeKind)> {
-    let stripped = raw.strip_prefix("in:").unwrap_or(raw);
-    let mut parts = stripped.splitn(3, ':');
-    let token = parts.next()?.trim();
-    let persona_key = parts.next()?.trim();
-    let mode = InlineModeKind::parse(parts.next()?.trim())?;
-    if token.is_empty() || persona_key.is_empty() {
-        return None;
-    }
-    Some((token.to_string(), persona_key.to_string(), mode))
-}
-
-struct InlinePreset {
-    emoji: &'static str,
-    title: &'static str,
-    persona_key: &'static str,
-    mode: InlineModeKind,
-    subtitle: &'static str,
-}
-
-const PRESETS: &[InlinePreset] = &[
-    InlinePreset {
-        emoji: "🏛",
-        title: "Ask as Cicero",
-        persona_key: "cicero",
-        mode: InlineModeKind::Ask,
-        subtitle: "Roman orator & statesman",
-    },
-    InlinePreset {
-        emoji: "🦉",
-        title: "Ask as Plato",
-        persona_key: "plato",
-        mode: InlineModeKind::Ask,
-        subtitle: "Socratic dialectic & allegories",
-    },
-    InlinePreset {
-        emoji: "🛡",
-        title: "Ask as Marcus Aurelius",
-        persona_key: "aurelius",
-        mode: InlineModeKind::Ask,
-        subtitle: "Stoic calm & clarity",
-    },
-    InlinePreset {
-        emoji: "⚖️",
-        title: "Ask as Aristotle",
-        persona_key: "aristotle",
-        mode: InlineModeKind::Ask,
-        subtitle: "Analytical Golden Mean",
-    },
-    InlinePreset {
-        emoji: "🦊",
-        title: "Ask as Machiavelli",
-        persona_key: "machiavelli",
-        mode: InlineModeKind::Ask,
-        subtitle: "Pragmatic realpolitik",
-    },
-    InlinePreset {
-        emoji: "💬",
-        title: "Ask Neutral",
-        persona_key: "neutral",
-        mode: InlineModeKind::Ask,
-        subtitle: "Direct, concise answer",
-    },
-    InlinePreset {
-        emoji: "🎭",
-        title: "Dialectical Debate",
-        persona_key: "cicero",
-        mode: InlineModeKind::Debate,
-        subtitle: "Thesis · Antithesis · Synthesis",
-    },
-];
 
 pub async fn handle_inline_query(
     bot: Bot,
@@ -340,58 +242,40 @@ pub async fn handle_inline_query(
 
     let token = state
         .inline_cache
-        .store(user_id, clean_query.clone(), tone)
+        .store(clean_query.clone(), overrides.persona.clone(), tone)
         .await;
 
-    let preview: String = clean_query.chars().take(90).collect();
-    let preferred_key = overrides.persona.as_ref().map(|p| p.key_name());
+    let preview: String = clean_query.chars().take(110).collect();
+    let title = match &overrides.persona {
+        Some(p) => format!("🏛 Ask Cicerone ({})", p.display_name()),
+        None => "🏛 Ask Cicerone".to_string(),
+    };
 
-    let mut ordered_presets: Vec<&InlinePreset> = PRESETS.iter().collect();
-    if let Some(pref) = preferred_key {
-        ordered_presets.sort_by_key(|p| {
-            if p.persona_key == pref && p.mode == InlineModeKind::Ask {
-                0
-            } else {
-                1
-            }
-        });
-    }
+    let placeholder_html = format!(
+        "🏛 <b>Cicerone</b> — <i>composing answer…</i>\n<blockquote>{}</blockquote>",
+        escape_html(&clean_query)
+    );
 
-    let results: Vec<InlineQueryResult> = ordered_presets
-        .into_iter()
-        .map(|preset| {
-            let result_id = encode_inline_id(&token, preset.persona_key, preset.mode);
-            let cb_data = format!("in:{result_id}");
-            let placeholder_html = format!(
-                "{} <b>{}</b> — <i>composing answer…</i>\n<blockquote>{}</blockquote>",
-                preset.emoji,
-                escape_html(preset.title),
-                escape_html(&clean_query)
-            );
-            // Attaching an inline keyboard guarantees Telegram provides `inline_message_id`
-            // for automatic `ChosenInlineResult` editing AND serves as a fallback trigger
-            // if `/setinlinefeedback` is not yet enabled in @BotFather.
-            let kb = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
-                "✨ Generate Answer",
-                cb_data,
-            )]]);
+    // Telegram Bot API only populates `ChosenInlineResult.inline_message_id` (required
+    // to edit/stream the message) when an initial `reply_markup` is attached.
+    // This passive indicator disappears automatically on the first streamed edit.
+    let kb = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
+        "⏳ Composing…",
+        "in:noop",
+    )]]);
 
-            let article = InlineQueryResultArticle::new(
-                result_id,
-                format!("{} {}", preset.emoji, preset.title),
-                InputMessageContent::Text(
-                    InputMessageContentText::new(placeholder_html).parse_mode(ParseMode::Html),
-                ),
-            )
-            .description(format!("{} · {preview}", preset.subtitle))
-            .reply_markup(kb);
-
-            InlineQueryResult::Article(article)
-        })
-        .collect();
+    let article = InlineQueryResultArticle::new(
+        token,
+        title,
+        InputMessageContent::Text(
+            InputMessageContentText::new(placeholder_html).parse_mode(ParseMode::Html),
+        ),
+    )
+    .description(preview)
+    .reply_markup(kb);
 
     if let Err(err) = bot
-        .answer_inline_query(q.id, results)
+        .answer_inline_query(q.id, vec![InlineQueryResult::Article(article)])
         .cache_time(0)
         .is_personal(true)
         .await
@@ -411,10 +295,6 @@ pub async fn handle_chosen_inline_result(
         return Ok(());
     };
 
-    let Some((token, persona_key, mode)) = decode_inline_id(&chosen.result_id) else {
-        return Ok(());
-    };
-
     let user_id = chosen.from.id.0 as i64;
     let display_name = format_user_display(&chosen.from);
     let Ok(user) = state
@@ -425,8 +305,9 @@ pub async fn handle_chosen_inline_result(
         return Ok(());
     };
 
-    let cached = state.inline_cache.get(&token).await;
+    let cached = state.inline_cache.get(chosen.result_id.trim()).await;
     let overrides = parse_inline_overrides(chosen.query.trim());
+
     let query_text = cached
         .as_ref()
         .map(|c| c.query.clone())
@@ -438,19 +319,27 @@ pub async fn handle_chosen_inline_result(
                 overrides.cleaned_text
             }
         });
+
+    let persona = cached
+        .as_ref()
+        .and_then(|c| c.persona_override.clone())
+        .or(overrides.persona)
+        .unwrap_or_else(|| {
+            Persona::from_db(&user.persona, user.custom_persona_prompt.as_deref())
+        });
+
     let tone = cached
         .as_ref()
         .map(|c| c.tone)
         .or(overrides.tone)
-        .unwrap_or(Tone::Balanced);
+        .unwrap_or_else(|| Tone::from_db(&user.tone));
 
     fulfill_inline_generation(
         &bot,
         &state,
         &user,
         &inline_message_id,
-        &persona_key,
-        mode,
+        persona,
         tone,
         &query_text,
     )
@@ -459,16 +348,13 @@ pub async fn handle_chosen_inline_result(
     Ok(())
 }
 
-/// Shared executor called by `ChosenInlineResult` (automatic when `/setinlinefeedback` is ON)
-/// and by inline `CallbackQuery` (manual fallback button click).
-#[allow(clippy::too_many_arguments)]
-pub async fn fulfill_inline_generation(
+/// Executor called by `ChosenInlineResult` (automatic when `/setinlinefeedback` is enabled).
+async fn fulfill_inline_generation(
     bot: &Bot,
     state: &Arc<AppState>,
     user: &UserRecord,
     inline_message_id: &str,
-    persona_key: &str,
-    mode: InlineModeKind,
+    persona: Persona,
     tone: Tone,
     query_text: &str,
 ) {
@@ -542,12 +428,6 @@ pub async fn fulfill_inline_generation(
         }
     }
 
-    let persona = Persona::from_db(persona_key, None);
-    let (command_name, directive) = match mode {
-        InlineModeKind::Ask => ("/inline", DIRECTIVE_INLINE_ASK),
-        InlineModeKind::Debate => ("/inline:debate", DIRECTIVE_INLINE_DEBATE),
-    };
-
     // Wait briefly (up to 400ms; wakes immediately when `via_bot` arrives) to capture `reply_to_message`
     // in groups where Cicerone is a member.
     let reply_ctx = state
@@ -576,7 +456,7 @@ pub async fn fulfill_inline_generation(
     };
 
     let req = LlmRequest {
-        system_prompt: build_system_prompt(&persona, tone, directive),
+        system_prompt: build_system_prompt(&persona, tone, DIRECTIVE_INLINE_ASK),
         messages: vec![ChatTurn {
             role: Role::User,
             content: llm_user_content,
@@ -669,7 +549,7 @@ pub async fn fulfill_inline_generation(
                 .record_usage(&NewUsageRecord {
                     telegram_user_id: user.telegram_user_id,
                     telegram_chat_id: effective_chat_id,
-                    command: command_name.to_string(),
+                    command: "/inline".to_string(),
                     provider: provider.as_str().to_string(),
                     model: model.clone(),
                     persona: persona.key_name().to_string(),
@@ -684,19 +564,15 @@ pub async fn fulfill_inline_generation(
                 .await;
 
             let body_html = markdown_to_telegram_html(&resp.text);
-            let mode_label = match mode {
-                InlineModeKind::Ask => persona.display_name().to_string(),
-                InlineModeKind::Debate => format!("{} · Debate", persona.display_name()),
-            };
-            let footer = format!("\n\n<i>— Cicerone · {}</i>", escape_html(&mode_label));
+            let footer = "\n\n<i>— Cicerone</i>";
 
             // Keep combined HTML safely under Telegram's 4096-character single-message limit
             let max_body = 3950usize.saturating_sub(header.chars().count() + footer.chars().count());
             let final_html = if body_html.chars().count() <= max_body {
                 format!("{header}{body_html}{footer}")
             } else {
-                // Re-render truncated raw markdown so we never slice inside an HTML tag
-                let truncated_md: String = resp.text.chars().take(max_body.saturating_sub(120)).collect();
+                let truncated_md: String =
+                    resp.text.chars().take(max_body.saturating_sub(120)).collect();
                 let safe_body = markdown_to_telegram_html(&format!("{truncated_md}…"));
                 format!("{header}{safe_body}{footer}")
             };
@@ -710,7 +586,7 @@ pub async fn fulfill_inline_generation(
                 .record_usage(&NewUsageRecord {
                     telegram_user_id: user.telegram_user_id,
                     telegram_chat_id: effective_chat_id,
-                    command: command_name.to_string(),
+                    command: "/inline".to_string(),
                     provider: provider.as_str().to_string(),
                     model: model.clone(),
                     persona: persona.key_name().to_string(),
@@ -731,7 +607,7 @@ pub async fn fulfill_inline_generation(
                     error_code: Some(code.to_string()),
                     telegram_user_id: Some(user.telegram_user_id),
                     telegram_chat_id: Some(effective_chat_id),
-                    command: Some(command_name.to_string()),
+                    command: Some("/inline".to_string()),
                     provider: Some(provider.as_str().to_string()),
                     model: Some(model.clone()),
                     message: err.to_string(),
@@ -854,27 +730,15 @@ async fn edit_inline_html_with_fallback(
 mod tests {
     use super::*;
 
-    #[test]
-    fn encodes_and_decodes_inline_ids() {
-        let id = encode_inline_id("a1b2c3d4", "plato", InlineModeKind::Ask);
-        assert!(id.len() <= 64);
-        assert_eq!(
-            decode_inline_id(&id),
-            Some(("a1b2c3d4".into(), "plato".into(), InlineModeKind::Ask))
-        );
-        assert_eq!(
-            decode_inline_id(&format!("in:{id}")),
-            Some(("a1b2c3d4".into(), "plato".into(), InlineModeKind::Ask))
-        );
-    }
-
     #[tokio::test]
-    async fn inline_cache_stores_and_deduplicates_claims() {
+    async fn inline_cache_stores_debounces_and_captures_replies() {
         let cache = InlineCache::new();
-        let tok = cache.store(42, "Why is Rust fast?".into(), Tone::Balanced).await;
+        let tok = cache
+            .store("Why is Rust fast?".into(), Some(Persona::Plato), Tone::Balanced)
+            .await;
         let entry = cache.get(&tok).await.unwrap();
-        assert_eq!(entry.owner_uid, 42);
         assert_eq!(entry.query, "Why is Rust fast?");
+        assert_eq!(entry.persona_override, Some(Persona::Plato));
 
         assert!(cache.claim_inline_message("imid_123").await);
         assert!(!cache.claim_inline_message("imid_123").await);

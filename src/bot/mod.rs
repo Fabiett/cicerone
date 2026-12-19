@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use teloxide::prelude::*;
 use teloxide::types::UserId;
+use tokio::sync::watch;
 
 pub struct AppState {
     pub config: Config,
@@ -23,12 +24,23 @@ pub struct AppState {
     pub rate_limiter: RateLimiter,
     pub inline_cache: InlineCache,
     pub context_cache: ContextConsentCache,
+    pub shutdown_tx: watch::Sender<Option<String>>,
     pub bot_username: String,
     pub bot_id: UserId,
     pub started_at: Instant,
 }
 
-pub async fn run_bot(bot: Bot, state: Arc<AppState>) {
+impl AppState {
+    pub fn request_shutdown(&self, reason: impl Into<String>) {
+        let _ = self.shutdown_tx.send(Some(reason.into()));
+    }
+}
+
+pub async fn run_bot(
+    bot: Bot,
+    state: Arc<AppState>,
+    mut shutdown_rx: watch::Receiver<Option<String>>,
+) {
     if let Err(err) = commands::register_bot_commands(&bot).await {
         tracing::warn!(error = %err, "Failed to register Telegram command menu");
     }
@@ -57,6 +69,23 @@ pub async fn run_bot(bot: Bot, state: Arc<AppState>) {
             tracing::info!(reason, "Shutdown signal received; stopping dispatcher and notifying admins");
             let _ = shutdown_token.shutdown();
             admin::notify_admins_offline(&bot, &state, reason).await;
+        }
+        reason = wait_for_admin_shutdown(&mut shutdown_rx) => {
+            tracing::info!(reason = %reason, "Admin restart/shutdown requested; stopping dispatcher and notifying admins");
+            let _ = shutdown_token.shutdown();
+            admin::notify_admins_offline(&bot, &state, &reason).await;
+        }
+    }
+}
+
+async fn wait_for_admin_shutdown(rx: &mut watch::Receiver<Option<String>>) -> String {
+    loop {
+        if let Some(reason) = rx.borrow().clone() {
+            return reason;
+        }
+        if rx.changed().await.is_err() {
+            // Sender dropped; pend forever so other select branches drive shutdown
+            std::future::pending::<()>().await;
         }
     }
 }

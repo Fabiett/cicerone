@@ -4,7 +4,6 @@ use crate::bot::handlers::{
     decode_model_callback, execute_llm_streaming, execute_poll_action, format_user_display,
     resolve_style, send_html_reply, send_key_required_prompt,
 };
-use crate::bot::inline::{decode_inline_id, fulfill_inline_generation};
 use crate::bot::AppState;
 use crate::format::escape_html;
 use crate::llm::{ChatTurn, LlmRequest, Role};
@@ -28,57 +27,12 @@ pub async fn handle_callback(
     let user_id = q.from.id.0 as i64;
     let display_name = format_user_display(&q.from);
 
-    // Inline message fallback button (`in:{token}:{persona}:{mode}`) when `/setinlinefeedback` isn't enabled
-    if let Some(inline_msg_id) = q.inline_message_id.clone() {
-        if data.starts_with("in:") {
-            let Some((token, persona_key, mode)) = decode_inline_id(&data) else {
-                let _ = bot.answer_callback_query(q.id).await;
-                return Ok(());
-            };
-            let Some(pending) = state.inline_cache.get(&token).await else {
-                let _ = bot
-                    .answer_callback_query(q.id)
-                    .text("Inline request expired. Try typing @bot again.")
-                    .show_alert(true)
-                    .await;
-                return Ok(());
-            };
-            if user_id != pending.owner_uid
-                && !state.db.has_any_api_key(user_id).await.unwrap_or(false)
-            {
-                let _ = bot
-                    .answer_callback_query(q.id)
-                    .text("Only registered API key holders can trigger generation.")
-                    .show_alert(true)
-                    .await;
-                return Ok(());
-            }
-            let Ok(user) = state
-                .db
-                .upsert_user(user_id, q.from.username.as_deref(), &display_name)
-                .await
-            else {
-                let _ = bot.answer_callback_query(q.id).await;
-                return Ok(());
-            };
-            let _ = bot
-                .answer_callback_query(q.id)
-                .text("Generating answer…")
-                .await;
-            fulfill_inline_generation(
-                &bot,
-                &state,
-                &user,
-                &inline_msg_id,
-                &persona_key,
-                mode,
-                pending.tone,
-                &pending.query,
-            )
+    // Passive composing placeholder indicator on inline messages (vanishes on first streamed edit)
+    if q.inline_message_id.is_some() {
+        let _ = bot
+            .answer_callback_query(q.id)
+            .text("Composing answer…")
             .await;
-            return Ok(());
-        }
-        let _ = bot.answer_callback_query(q.id).await;
         return Ok(());
     }
 

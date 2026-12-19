@@ -47,10 +47,7 @@ pub const DIRECTIVE_CHAT_CONTINUOUS: &str =
     "You are in an active, ongoing conversation with the user/group. Respond naturally with awareness of the recent conversational turns while staying concise and well-formatted for Telegram.";
 
 pub const DIRECTIVE_INLINE_ASK: &str =
-    "You were invoked via Telegram Inline Mode in an external chat. Give a sharp, self-contained, punchy answer (under ~1800 characters) that reads great as a standalone shared message.";
-
-pub const DIRECTIVE_INLINE_DEBATE: &str =
-    "You were invoked via Telegram Inline Mode to run a concise dialectical breakdown (under ~1800 characters): Thesis, Antithesis, and Synthesis in clean bullet points.";
+    "You were invoked via Telegram Inline Mode. Fulfill the user's prompt directly in a sharp, self-contained, punchy response (under ~2000 characters) that reads great as a standalone shared message. If the user's prompt explicitly asks for a specific style, persona, or format (e.g. debate, Plato, stoic, summary, list), prioritize that instruction over the default voice.";
 
 pub const DIRECTIVE_MEDIATE: &str = "\
 You are mediating a conflict or heated discussion in a Telegram group. Based on the transcript:

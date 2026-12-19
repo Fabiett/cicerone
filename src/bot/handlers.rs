@@ -356,7 +356,7 @@ async fn send_help(bot: &Bot, msg: &Message, state: &Arc<AppState>) -> ResponseR
          • <code>/status</code> — view your active setup &amp; chat settings\n\n\
          <b>2. Q&amp;A, Continuous Chat, Inline Mode &amp; Group Mediation</b>\n\
          • <code>/ask &lt;question&gt;</code> — one-shot answer (or <code>@{bot_user} &lt;question&gt;</code>)\n\
-         • <b>Inline anywhere:</b> type <code>@{bot_user} &lt;question&gt;</code> in <i>any</i> chat &amp; pick a voice card\n\
+         • <b>Inline anywhere:</b> type <code>@{bot_user} &lt;prompt&gt;</code> in <i>any</i> chat (prompt-driven)\n\
          • <code>/chat [message]</code> — start continuous conversation until <code>/stop</code>\n\
          • <code>/stop</code> — end continuous conversation mode\n\
          • <code>/mediate [focus]</code> — resolve a group conflict fairly\n\
