@@ -1,3 +1,4 @@
+use crate::bot::admin::handle_admin_command;
 use crate::bot::commands::{parse_command, Command};
 use crate::bot::context::{send_context_permission_prompt, PendingContextRequest};
 use crate::bot::AppState;
@@ -236,6 +237,23 @@ async fn dispatch_command(
         Command::Forget => {
             handle_forget(bot, msg, state, chat).await?;
         }
+        Command::Admin(args) => {
+            handle_admin_command(bot, msg, state, &args).await?;
+        }
+        Command::MyId => {
+            let role_badge = if state.config.is_admin(user.telegram_user_id) {
+                " · <b>Admin</b>"
+            } else {
+                ""
+            };
+            let html = format!(
+                "🪪 <b>Telegram IDs</b>\n\
+                 • Your User ID: <code>{}</code>{role_badge}\n\
+                 • This Chat ID: <code>{}</code>",
+                user.telegram_user_id, chat.telegram_chat_id
+            );
+            send_html_reply(bot, msg.chat.id, Some(msg.id), &html, None).await?;
+        }
         Command::Usage(args) => {
             handle_usage(bot, msg, state, user, &args).await?;
         }
@@ -325,7 +343,8 @@ async fn send_help(bot: &Bot, msg: &Message, state: &Arc<AppState>) -> ResponseR
          • <code>/context &lt;auto|ask|off|status&gt;</code> — ask permission before pulling group messages\n\
          • <code>/usage</code> · <code>/usage @user</code> · <code>/usage users [24h|7d|30d|all]</code>\n\
          • <code>/setbudget &lt;daily_tokens|off&gt;</code> — personal 24h token cap\n\
-         • <code>/forget</code> — clear buffered history · <code>/ignoreme</code> — opt out of buffering"
+         • <code>/forget</code> — clear buffered history · <code>/ignoreme</code> — opt out of buffering\n\
+         • <code>/myid</code> — show your Telegram user/chat ID · <code>/admin</code> — admin toolbox"
     );
     send_html_reply(bot, msg.chat.id, Some(msg.id), &html, None).await
 }

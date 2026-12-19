@@ -27,6 +27,8 @@ pub enum Command {
     SetBudget(String),
     Forget,
     IgnoreMe,
+    Admin(String),
+    MyId,
 }
 
 /// Parses a Telegram slash command (handling optional `@bot_username` suffix).
@@ -78,6 +80,8 @@ pub fn parse_command(text: &str, bot_username: &str) -> Option<Command> {
         "setbudget" => Some(Command::SetBudget(args)),
         "forget" => Some(Command::Forget),
         "ignoreme" => Some(Command::IgnoreMe),
+        "admin" => Some(Command::Admin(args)),
+        "myid" | "id" => Some(Command::MyId),
         _ => None,
     }
 }
@@ -106,6 +110,8 @@ pub async fn register_bot_commands(bot: &Bot) -> ResponseResult<()> {
         BotCommand::new("delkey", "DM only: delete stored API key(s)"),
         BotCommand::new("forget", "Wipe buffered message history for this chat"),
         BotCommand::new("ignoreme", "Toggle opt-out of message buffering"),
+        BotCommand::new("myid", "Show your Telegram user ID and current chat ID"),
+        BotCommand::new("admin", "Admin toolbox (requires ADMIN_USER_ID)"),
         BotCommand::new("help", "Show all commands and setup instructions"),
     ];
     bot.set_my_commands(cmds).await?;
@@ -135,6 +141,11 @@ mod tests {
             parse_command("/context ask", "cicerone_bot"),
             Some(Command::Context("ask".into()))
         );
+        assert_eq!(
+            parse_command("/admin users", "cicerone_bot"),
+            Some(Command::Admin("users".into()))
+        );
+        assert_eq!(parse_command("/myid", "cicerone_bot"), Some(Command::MyId));
         assert_eq!(
             parse_command("/ask@other_bot hello", "cicerone_bot"),
             None

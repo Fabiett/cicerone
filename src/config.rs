@@ -14,7 +14,14 @@ pub struct Config {
     pub rate_limit_chat_per_min: u32,
     pub default_daily_token_budget: i64,
     pub watch_cooldown_minutes: i64,
+    pub admin_user_ids: Vec<i64>,
     pub log_format: LogFormat,
+}
+
+impl Config {
+    pub fn is_admin(&self, telegram_user_id: i64) -> bool {
+        self.admin_user_ids.contains(&telegram_user_id)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +62,7 @@ impl Config {
         let rate_limit_chat_per_min = env_parse("RATE_LIMIT_CHAT_PER_MIN", 20u32)?.max(1);
         let default_daily_token_budget = env_parse("DEFAULT_DAILY_TOKEN_BUDGET", 0i64)?.max(0);
         let watch_cooldown_minutes = env_parse("WATCH_COOLDOWN_MINUTES", 15i64)?.max(1);
+        let admin_user_ids = parse_admin_ids_from_env()?;
 
         let log_format = match std::env::var("LOG_FORMAT")
             .unwrap_or_else(|_| "json".to_string())
@@ -77,6 +85,7 @@ impl Config {
             rate_limit_chat_per_min,
             default_daily_token_budget,
             watch_cooldown_minutes,
+            admin_user_ids,
             log_format,
         })
     }
@@ -95,6 +104,41 @@ pub fn parse_master_key(hex_str: &str) -> Result<[u8; 32]> {
     let mut key = [0u8; 32];
     key.copy_from_slice(&bytes);
     Ok(key)
+}
+
+fn parse_admin_ids_from_env() -> Result<Vec<i64>> {
+    let mut raw = Vec::new();
+    if let Ok(v) = std::env::var("ADMIN_USER_ID") {
+        if !v.trim().is_empty() {
+            raw.push(v);
+        }
+    }
+    if let Ok(v) = std::env::var("ADMIN_USER_IDS") {
+        if !v.trim().is_empty() {
+            raw.push(v);
+        }
+    }
+    parse_admin_ids(&raw.join(","))
+}
+
+pub fn parse_admin_ids(raw: &str) -> Result<Vec<i64>> {
+    let mut ids = Vec::new();
+    for part in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let id: i64 = trimmed
+            .parse()
+            .with_context(|| format!("Invalid Telegram numeric ID in ADMIN_USER_ID(S): {trimmed}"))?;
+        if id <= 0 {
+            bail!("ADMIN_USER_ID(S) entries must be positive Telegram user IDs, got {id}");
+        }
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
 }
 
 fn env_parse<T: std::str::FromStr>(name: &str, default: T) -> Result<T>
@@ -125,5 +169,17 @@ mod tests {
     #[test]
     fn rejects_short_master_key() {
         assert!(parse_master_key("deadbeef").is_err());
+    }
+
+    #[test]
+    fn parses_single_and_multiple_admin_ids() {
+        assert_eq!(parse_admin_ids("").unwrap(), Vec::<i64>::new());
+        assert_eq!(parse_admin_ids("123456").unwrap(), vec![123456]);
+        assert_eq!(
+            parse_admin_ids("123456, 789012, 123456").unwrap(),
+            vec![123456, 789012]
+        );
+        assert!(parse_admin_ids("not_a_number").is_err());
+        assert!(parse_admin_ids("-100").is_err());
     }
 }

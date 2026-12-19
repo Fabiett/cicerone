@@ -69,6 +69,47 @@ pub struct UserGroupSummary {
     pub buffered_count: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct AdminSystemStats {
+    pub total_users: i64,
+    pub users_with_keys: i64,
+    pub total_chats: i64,
+    pub group_chats: i64,
+    pub active_chat_sessions: i64,
+    pub active_watch_chats: i64,
+    pub buffered_messages: i64,
+    pub requests_24h: i64,
+    pub errors_24h: i64,
+    pub tokens_24h: i64,
+    pub cost_24h_usd: f64,
+    pub tokens_all_time: i64,
+    pub cost_all_time_usd: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AdminUserRow {
+    pub telegram_user_id: i64,
+    pub display_name: String,
+    pub username: Option<String>,
+    pub key_count: i64,
+    pub active_provider: String,
+    pub active_model: String,
+    pub total_tokens: i64,
+    pub estimated_cost_usd: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AdminChatRow {
+    pub telegram_chat_id: i64,
+    pub chat_type: String,
+    pub title: Option<String>,
+    pub persona: String,
+    pub context_mode: String,
+    pub chat_active: i64,
+    pub watch_enabled: i64,
+    pub buffered_count: i64,
+}
+
 #[derive(Debug, Clone, FromRow)]
 pub struct BufferedMessage {
     pub id: i64,
@@ -855,6 +896,192 @@ impl Db {
         Ok(res.rows_affected())
     }
 
+    pub async fn get_admin_system_stats(&self, max_age_hours: i64) -> Result<AdminSystemStats> {
+        let msg_cutoff = (Utc::now() - Duration::hours(max_age_hours)).to_rfc3339();
+        let usage_cutoff = (Utc::now() - Duration::hours(24)).to_rfc3339();
+
+        let total_users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&self.pool)
+            .await?;
+        let users_with_keys: i64 =
+            sqlx::query_scalar("SELECT COUNT(DISTINCT telegram_user_id) FROM api_keys")
+                .fetch_one(&self.pool)
+                .await?;
+        let total_chats: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chats")
+            .fetch_one(&self.pool)
+            .await?;
+        let group_chats: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM chats WHERE chat_type IN ('group', 'supergroup')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        let active_chat_sessions: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM chats WHERE chat_active != 0")
+                .fetch_one(&self.pool)
+                .await?;
+        let active_watch_chats: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM chats WHERE watch_enabled != 0")
+                .fetch_one(&self.pool)
+                .await?;
+        let buffered_messages: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM group_messages WHERE created_at >= ?1")
+                .bind(&msg_cutoff)
+                .fetch_one(&self.pool)
+                .await?;
+
+        let u24 = sqlx::query(
+            r#"
+            SELECT
+                COUNT(*) AS requests,
+                COALESCE(SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END), 0) AS errors,
+                COALESCE(SUM(total_tokens), 0) AS tokens,
+                COALESCE(SUM(estimated_cost_usd), 0.0) AS cost
+            FROM token_usage
+            WHERE created_at >= ?1
+            "#,
+        )
+        .bind(&usage_cutoff)
+        .fetch_one(&self.pool)
+        .await?;
+
+        let uall = sqlx::query(
+            r#"
+            SELECT
+                COALESCE(SUM(total_tokens), 0) AS tokens,
+                COALESCE(SUM(estimated_cost_usd), 0.0) AS cost
+            FROM token_usage
+            WHERE status = 'ok'
+            "#,
+        )
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(AdminSystemStats {
+            total_users,
+            users_with_keys,
+            total_chats,
+            group_chats,
+            active_chat_sessions,
+            active_watch_chats,
+            buffered_messages,
+            requests_24h: u24.get("requests"),
+            errors_24h: u24.get("errors"),
+            tokens_24h: u24.get("tokens"),
+            cost_24h_usd: u24.get("cost"),
+            tokens_all_time: uall.get("tokens"),
+            cost_all_time_usd: uall.get("cost"),
+        })
+    }
+
+    pub async fn list_admin_users(&self, limit: i64) -> Result<Vec<AdminUserRow>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                u.telegram_user_id,
+                u.display_name,
+                u.username,
+                (SELECT COUNT(*) FROM api_keys k WHERE k.telegram_user_id = u.telegram_user_id) AS key_count,
+                u.active_provider,
+                u.active_model,
+                COALESCE((SELECT SUM(t.total_tokens) FROM token_usage t WHERE t.telegram_user_id = u.telegram_user_id AND t.status = 'ok'), 0) AS total_tokens,
+                COALESCE((SELECT SUM(t.estimated_cost_usd) FROM token_usage t WHERE t.telegram_user_id = u.telegram_user_id AND t.status = 'ok'), 0.0) AS estimated_cost_usd
+            FROM users u
+            ORDER BY total_tokens DESC, key_count DESC, u.updated_at DESC
+            LIMIT ?1
+            "#,
+        )
+        .bind(limit.clamp(1, 50))
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| AdminUserRow {
+                telegram_user_id: r.get("telegram_user_id"),
+                display_name: r.get("display_name"),
+                username: r.get("username"),
+                key_count: r.get("key_count"),
+                active_provider: r.get("active_provider"),
+                active_model: r.get("active_model"),
+                total_tokens: r.get("total_tokens"),
+                estimated_cost_usd: r.get("estimated_cost_usd"),
+            })
+            .collect())
+    }
+
+    pub async fn list_admin_chats(
+        &self,
+        max_age_hours: i64,
+        limit: i64,
+    ) -> Result<Vec<AdminChatRow>> {
+        let cutoff = (Utc::now() - Duration::hours(max_age_hours)).to_rfc3339();
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                c.telegram_chat_id,
+                c.chat_type,
+                c.title,
+                c.persona,
+                c.context_mode,
+                c.chat_active,
+                c.watch_enabled,
+                (SELECT COUNT(*) FROM group_messages gm WHERE gm.telegram_chat_id = c.telegram_chat_id AND gm.created_at >= ?1) AS buffered_count
+            FROM chats c
+            ORDER BY c.chat_active DESC, c.watch_enabled DESC, buffered_count DESC, c.updated_at DESC
+            LIMIT ?2
+            "#,
+        )
+        .bind(&cutoff)
+        .bind(limit.clamp(1, 50))
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| AdminChatRow {
+                telegram_chat_id: r.get("telegram_chat_id"),
+                chat_type: r.get("chat_type"),
+                title: r.get("title"),
+                persona: r.get("persona"),
+                context_mode: r.get("context_mode"),
+                chat_active: r.get("chat_active"),
+                watch_enabled: r.get("watch_enabled"),
+                buffered_count: r.get("buffered_count"),
+            })
+            .collect())
+    }
+
+    pub async fn stop_all_chat_sessions(&self) -> Result<u64> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE chats SET chat_active = 0, chat_started_by = NULL, updated_at = ?1 WHERE chat_active != 0",
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn disable_all_watch_modes(&self) -> Result<u64> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE chats SET watch_enabled = 0, watch_enabled_by = NULL, watch_expires_at = NULL, updated_at = ?1 WHERE watch_enabled != 0",
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn list_group_chat_ids(&self) -> Result<Vec<i64>> {
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT telegram_chat_id FROM chats WHERE chat_type IN ('group', 'supergroup')",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids)
+    }
+
     pub async fn record_usage(&self, rec: &NewUsageRecord) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
@@ -1550,5 +1777,15 @@ mod tests {
         assert_eq!(groups[0].telegram_chat_id, -301);
         assert_eq!(groups[0].title, "Roman Senate");
         assert_eq!(groups[0].buffered_count, 1);
+
+        let stats = db.get_admin_system_stats(24).await.unwrap();
+        assert_eq!(stats.total_users, 1);
+        assert_eq!(stats.group_chats, 2);
+        assert_eq!(stats.buffered_messages, 2);
+
+        db.set_chat_active(-301, true, Some(55)).await.unwrap();
+        db.set_chat_watch(-301, true, Some(55), None).await.unwrap();
+        assert_eq!(db.stop_all_chat_sessions().await.unwrap(), 1);
+        assert_eq!(db.disable_all_watch_modes().await.unwrap(), 1);
     }
 }

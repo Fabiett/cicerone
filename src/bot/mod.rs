@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod callbacks;
 pub mod commands;
 pub mod context;
@@ -31,6 +32,9 @@ pub async fn run_bot(bot: Bot, state: Arc<AppState>) {
     if let Err(err) = commands::register_bot_commands(&bot).await {
         tracing::warn!(error = %err, "Failed to register Telegram command menu");
     }
+
+    // Notify configured admin ID(s) that Cicerone is online
+    admin::notify_admins_online(&bot, &state).await;
 
     let handler = dptree::entry()
         .branch(Update::filter_message().endpoint(handlers::handle_message))

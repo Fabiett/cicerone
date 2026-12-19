@@ -55,10 +55,10 @@ flowchart LR
     - `/usage @username`, `/usage <telegram_user_id>`, or replying to a user's message with `/usage` — that specific user's consumption report.
     - `/usage users [24h|7d|30d|all] [global]` — ranked per-user token consumption breakdown.
   - **Web Dashboard**: Embedded zero-CDN dark-mode UI (`axum`) on port `8080` (`/`, `/healthz`, `/api/stats/*`) tracking prompt/completion tokens, estimated USD cost, latency, error rate, time-series charts, and per-user/model/command/chat breakdowns (metadata only — zero message content stored in telemetry).
-- **Privacy & Budget Controls**:
-  - `/forget` clears buffered messages for a chat.
-  - `/ignoreme` opts a user out of message buffering and immediately purges their buffered messages.
+- **Privacy, Budget & Admin Controls**:
+  - `/forget` clears buffered messages for a chat; `/ignoreme` opts a user out of message buffering and purges their stored messages.
   - `/setbudget <daily_tokens|off>` caps personal 24h token usage; server-side sliding-window rate limits prevent abuse.
+  - **Admin Toolbox (`ADMIN_USER_ID` / `ADMIN_USER_IDS`)**: When configured, Cicerone automatically DMs every admin when it comes online (with version, DB stats, and dashboard link) and unlocks `/admin` (interactive status panel, users/chats overview, prune, chat wipe, emergency stop-all `/chat` & `/watch`, broadcast, direct notify). Run `/myid` to see your Telegram numeric ID.
 
 ---
 
@@ -89,6 +89,8 @@ flowchart LR
 | `/setbudget <daily_tokens\|off>` | DM & Group | Yes | Sets personal 24h token budget cap |
 | `/forget` | DM & Group | No | Wipes buffered message history for the current chat |
 | `/ignoreme` | DM & Group | No | Toggles opt-out of message buffering & purges your messages |
+| `/myid` | DM & Group | No | Displays your numeric Telegram user ID and current chat ID |
+| `/admin [subcmd]` | DM & Group | Admin | Interactive admin panel, users/chats list, prune, wipe, stopall, broadcast |
 
 ---
 
@@ -121,6 +123,7 @@ Copy [`.env.example`](.env.example) to `.env` and configure:
 | `RATE_LIMIT_CHAT_PER_MIN` | No | `20` | Per-chat sliding-window requests per minute |
 | `DEFAULT_DAILY_TOKEN_BUDGET` | No | `0` | Optional server-wide 24h token cap (`0` = unlimited) |
 | `WATCH_COOLDOWN_MINUTES` | No | `15` | Minimum minutes between `/watch` tension nudges per group |
+| `ADMIN_USER_ID` / `ADMIN_USER_IDS` | No | *(empty)* | Numeric Telegram user ID(s) receiving "bot online" startup DMs & `/admin` access |
 | `LOG_FORMAT` | No | `json` | `json` (structured stdout for Vector/VictoriaLogs) or `pretty` |
 | `RUST_LOG` | No | `cicerone=info,teloxide=warn` | Tracing filter directive |
 

@@ -1,3 +1,4 @@
+use crate::bot::admin::handle_admin_callback;
 use crate::bot::context::handle_context_callback;
 use crate::bot::handlers::{
     decode_model_callback, execute_llm_for_user, execute_poll_action, format_user_display,
@@ -95,6 +96,11 @@ pub async fn handle_callback(
     // Context permission approval / denial (`ctx:ok:<tok>`, `ctx:all:<tok>`, `ctx:no:<tok>`)
     if data.starts_with("ctx:") {
         return handle_context_callback(&bot, q, &state, chat_id, msg_id, &data).await;
+    }
+
+    // Admin toolbox callbacks (`adm:*`)
+    if data.starts_with("adm:") {
+        return handle_admin_callback(&bot, q, &state, chat_id, msg_id, &data).await;
     }
 
     // Continuous /chat inline stop button
