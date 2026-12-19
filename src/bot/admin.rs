@@ -33,6 +33,39 @@ pub async fn notify_admins_online(bot: &Bot, state: &Arc<AppState>) {
     }
 }
 
+/// Sends a graceful shutdown notification DM to every configured admin ID (bounded by a 5s timeout
+/// so Podman/systemd stops complete well before SIGKILL).
+pub async fn notify_admins_offline(bot: &Bot, state: &Arc<AppState>, reason: &str) {
+    if state.config.admin_user_ids.is_empty() {
+        return;
+    }
+
+    let body = build_offline_message(state, reason).await;
+    let send_all = async {
+        for &admin_id in &state.config.admin_user_ids {
+            match send_html_reply(bot, ChatId(admin_id), None, &body, None).await {
+                Ok(()) => {
+                    tracing::info!(admin_id, reason, "Sent shutdown offline notification to admin");
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        admin_id,
+                        error = %err,
+                        "Failed to send shutdown notification to admin"
+                    );
+                }
+            }
+        }
+    };
+
+    if tokio::time::timeout(std::time::Duration::from_secs(5), send_all)
+        .await
+        .is_err()
+    {
+        tracing::warn!("Timed out waiting to deliver admin offline notification(s)");
+    }
+}
+
 pub async fn handle_admin_command(
     bot: &Bot,
     msg: &Message,
@@ -451,6 +484,35 @@ async fn build_online_message(state: &Arc<AppState>) -> String {
     }
 
     out.push_str("\n\n<i>Use the toolbox below or run <code>/admin help</code> anytime.</i>");
+    out
+}
+
+async fn build_offline_message(state: &Arc<AppState>, reason: &str) -> String {
+    let uptime = format_uptime(state.started_at.elapsed().as_secs());
+    let stats = state
+        .db
+        .get_admin_system_stats(state.config.buffer_max_age_hours)
+        .await;
+
+    let mut out = format!(
+        "🔴 <b>Cicerone is going offline</b>\n\n\
+         • Bot: <code>@{}</code> (<code>v{VERSION}</code>)\n\
+         • Reason: <code>{}</code>\n\
+         • Uptime: <code>{uptime}</code>\n",
+        escape_html(&state.bot_username),
+        escape_html(reason)
+    );
+
+    if let Ok(s) = stats {
+        out.push_str(&format!(
+            "• Last 24h: <code>{}</code> tokens · {} reqs ({} err) · <code>~${:.4}</code>",
+            format_int(s.tokens_24h),
+            s.requests_24h,
+            s.errors_24h,
+            s.cost_24h_usd
+        ));
+    }
+
     out
 }
 

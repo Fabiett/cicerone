@@ -42,11 +42,39 @@ pub async fn run_bot(bot: Bot, state: Arc<AppState>) {
         .branch(Update::filter_inline_query().endpoint(inline::handle_inline_query))
         .branch(Update::filter_chosen_inline_result().endpoint(inline::handle_chosen_inline_result));
 
-    let mut dispatcher = Dispatcher::builder(bot, handler)
-        .dependencies(dptree::deps![state])
-        .enable_ctrlc_handler()
+    let mut dispatcher = Dispatcher::builder(bot.clone(), handler)
+        .dependencies(dptree::deps![state.clone()])
         .build();
 
+    let shutdown_token = dispatcher.shutdown_token();
+
     tracing::info!("Starting Telegram long-polling dispatcher");
-    dispatcher.dispatch().await;
+    tokio::select! {
+        _ = dispatcher.dispatch() => {
+            tracing::info!("Telegram dispatcher exited");
+        }
+        reason = wait_for_shutdown_signal() => {
+            tracing::info!(reason, "Shutdown signal received; stopping dispatcher and notifying admins");
+            let _ = shutdown_token.shutdown();
+            admin::notify_admins_offline(&bot, &state, reason).await;
+        }
+    }
+}
+
+async fn wait_for_shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm =
+            signal(SignalKind::terminate()).expect("Failed to register SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => "SIGINT (Ctrl+C)",
+            _ = sigterm.recv() => "SIGTERM (container stop/restart)",
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "SIGINT (Ctrl+C)"
+    }
 }

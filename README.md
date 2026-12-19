@@ -58,7 +58,7 @@ flowchart LR
 - **Privacy, Budget & Admin Controls**:
   - `/forget` clears buffered messages for a chat; `/ignoreme` opts a user out of message buffering and purges their stored messages.
   - `/setbudget <daily_tokens|off>` caps personal 24h token usage; server-side sliding-window rate limits prevent abuse.
-  - **Admin Toolbox (`ADMIN_USER_ID` / `ADMIN_USER_IDS`)**: When configured, Cicerone automatically DMs every admin when it comes online (with version, DB stats, and dashboard link) and unlocks `/admin` (interactive status panel, users/chats overview, prune, chat wipe, emergency stop-all `/chat` & `/watch`, broadcast, direct notify). Run `/myid` to see your Telegram numeric ID.
+  - **Admin Toolbox (`ADMIN_USER_ID` / `ADMIN_USER_IDS`)**: When configured, Cicerone automatically DMs every admin when it comes **online** (`🟢`) and when it goes **offline** on container stop/restart (`🔴` via `SIGTERM`/`SIGINT`), and unlocks `/admin` (interactive status panel, error logs, users/chats overview, prune, chat wipe, emergency stop-all `/chat` & `/watch`, broadcast, direct notify). Run `/myid` to see your Telegram numeric ID.
 
 ---
 
