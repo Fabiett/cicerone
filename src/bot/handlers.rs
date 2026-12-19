@@ -2031,7 +2031,7 @@ async fn handle_ask(
         json_mode: false,
     };
 
-    if let Some((_visible, maybe_ctx_req)) = execute_llm_streaming(
+    if let Some((_visible, Some(ctx_req))) = execute_llm_streaming(
         bot,
         msg.chat.id,
         Some(msg.id),
@@ -2045,25 +2045,23 @@ async fn handle_ask(
     )
     .await?
     {
-        if let Some(ctx_req) = maybe_ctx_req {
-            maybe_prompt_for_context(
-                bot,
-                msg,
-                state,
-                user,
-                chat,
-                is_private,
-                &dm_groups,
-                group_total_buffered,
-                "/ask",
-                base_directive,
-                persona,
-                tone,
-                &overrides.cleaned_text,
-                ctx_req,
-            )
-            .await?;
-        }
+        maybe_prompt_for_context(
+            bot,
+            msg,
+            state,
+            user,
+            chat,
+            is_private,
+            &dm_groups,
+            group_total_buffered,
+            "/ask",
+            base_directive,
+            persona,
+            tone,
+            &overrides.cleaned_text,
+            ctx_req,
+        )
+        .await?;
     }
 
     Ok(())
