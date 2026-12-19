@@ -1,9 +1,10 @@
 use super::{
-    format_reqwest_error, map_http_error, send_with_retry, LlmError, LlmRequest, LlmResponse,
-    ModelInfo, Role,
+    format_reqwest_error, map_http_error, read_sse_stream, send_with_retry, LlmError, LlmRequest,
+    LlmResponse, ModelInfo, Role,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Serialize)]
 struct OpenAiRequest {
@@ -13,6 +14,32 @@ struct OpenAiRequest {
     max_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<ResponseFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
+}
+
+#[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Deserialize)]
+struct OpenAiStreamChunk {
+    #[serde(default)]
+    choices: Vec<OpenAiStreamChoice>,
+    usage: Option<OpenAiUsage>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiStreamChoice {
+    delta: Option<OpenAiDelta>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiDelta {
+    content: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -94,6 +121,8 @@ pub async fn complete(
         } else {
             None
         },
+        stream: None,
+        stream_options: None,
     };
 
     let resp = send_with_retry(|| {
@@ -152,6 +181,123 @@ pub async fn complete(
 
     Ok(LlmResponse {
         text,
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_stream(
+    http: &Client,
+    provider_name: &str,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    req: &LlmRequest,
+    is_openrouter: bool,
+    include_stream_usage: bool,
+    delta_tx: UnboundedSender<String>,
+) -> Result<LlmResponse, LlmError> {
+    let url = format!("{base_url}/chat/completions");
+
+    let mut messages = Vec::with_capacity(req.messages.len() + 1);
+    if !req.system_prompt.trim().is_empty() {
+        messages.push(OpenAiMessage {
+            role: "system".to_string(),
+            content: req.system_prompt.clone(),
+        });
+    }
+    for turn in &req.messages {
+        messages.push(OpenAiMessage {
+            role: match turn.role {
+                Role::User => "user".to_string(),
+                Role::Assistant => "assistant".to_string(),
+            },
+            content: turn.content.clone(),
+        });
+    }
+
+    let payload = OpenAiRequest {
+        model: model.to_string(),
+        messages,
+        temperature: req.temperature,
+        max_tokens: req.max_output_tokens,
+        response_format: if req.json_mode {
+            Some(ResponseFormat {
+                kind: "json_object".to_string(),
+            })
+        } else {
+            None
+        },
+        stream: Some(true),
+        stream_options: if include_stream_usage {
+            Some(StreamOptions {
+                include_usage: true,
+            })
+        } else {
+            None
+        },
+    };
+
+    let resp = send_with_retry(|| {
+        let mut builder = http.post(&url).bearer_auth(api_key).json(&payload);
+        if is_openrouter {
+            builder = builder.header("X-Title", "Cicerone Telegram Bot");
+        }
+        builder
+    })
+    .await?;
+
+    let status = resp.status().as_u16();
+    if status >= 400 {
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| LlmError::Network(format_reqwest_error(&e)))?;
+        return Err(map_http_error(provider_name, model, status, &body));
+    }
+
+    let mut full_text = String::new();
+    let mut prompt_tokens = 0u64;
+    let mut completion_tokens = 0u64;
+    let mut total_tokens = 0u64;
+
+    read_sse_stream(resp, |data| {
+        if data == "[DONE]" {
+            return;
+        }
+        if let Ok(parsed) = serde_json::from_str::<OpenAiStreamChunk>(data) {
+            if let Some(choice) = parsed.choices.into_iter().next() {
+                if let Some(delta) = choice.delta.and_then(|d| d.content) {
+                    if !delta.is_empty() {
+                        full_text.push_str(&delta);
+                        let _ = delta_tx.send(delta);
+                    }
+                }
+            }
+            if let Some(u) = parsed.usage {
+                prompt_tokens = u.prompt_tokens;
+                completion_tokens = u.completion_tokens;
+                total_tokens = if u.total_tokens > 0 {
+                    u.total_tokens
+                } else {
+                    prompt_tokens.saturating_add(completion_tokens)
+                };
+            }
+        }
+    })
+    .await?;
+
+    let trimmed = full_text.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(LlmError::EmptyResponse {
+            provider: provider_name.to_string(),
+        });
+    }
+
+    Ok(LlmResponse {
+        text: trimmed,
         prompt_tokens,
         completion_tokens,
         total_tokens,
@@ -362,5 +508,56 @@ mod tests {
             .unwrap();
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["gpt-4.1-mini", "o3-mini", "gpt-4o-mini"]);
+    }
+
+    #[tokio::test]
+    async fn streams_openai_sse_deltas_and_usage() {
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Seek \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"balance.\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":9,\"total_tokens\":49}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(header("authorization", "Bearer sk-test"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(sse_body))
+            .mount(&server)
+            .await;
+
+        let req = LlmRequest {
+            system_prompt: "Speak as Aristotle.".into(),
+            messages: vec![ChatTurn {
+                role: Role::User,
+                content: "Advice?".into(),
+            }],
+            temperature: 0.5,
+            max_output_tokens: 256,
+            json_mode: false,
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let resp = complete_stream(
+            &Client::new(),
+            "openai",
+            &server.uri(),
+            "sk-test",
+            "gpt-4o-mini",
+            &req,
+            false,
+            true,
+            tx,
+        )
+        .await
+        .unwrap();
+
+        let mut chunks = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            chunks.push(c);
+        }
+        assert_eq!(chunks, vec!["Seek ", "balance."]);
+        assert_eq!(resp.text, "Seek balance.");
+        assert_eq!(resp.total_tokens, 49);
     }
 }

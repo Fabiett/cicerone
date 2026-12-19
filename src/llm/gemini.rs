@@ -1,9 +1,10 @@
 use super::{
-    format_reqwest_error, map_http_error, send_with_retry, LlmError, LlmRequest, LlmResponse,
-    ModelInfo, Role,
+    format_reqwest_error, map_http_error, read_sse_stream, send_with_retry, LlmError, LlmRequest,
+    LlmResponse, ModelInfo, Role,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -167,6 +168,116 @@ pub async fn complete(
 
     Ok(LlmResponse {
         text,
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+    })
+}
+
+pub async fn complete_stream(
+    http: &Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    req: &LlmRequest,
+    delta_tx: UnboundedSender<String>,
+) -> Result<LlmResponse, LlmError> {
+    let url = format!("{base_url}/v1beta/models/{model}:streamGenerateContent?alt=sse");
+
+    let contents = req
+        .messages
+        .iter()
+        .map(|turn| GeminiContent {
+            role: Some(match turn.role {
+                Role::User => "user".to_string(),
+                Role::Assistant => "model".to_string(),
+            }),
+            parts: vec![GeminiPart {
+                text: turn.content.clone(),
+            }],
+        })
+        .collect();
+
+    let payload = GeminiRequest {
+        system_instruction: if req.system_prompt.trim().is_empty() {
+            None
+        } else {
+            Some(GeminiContent {
+                role: None,
+                parts: vec![GeminiPart {
+                    text: req.system_prompt.clone(),
+                }],
+            })
+        },
+        contents,
+        generation_config: GeminiGenerationConfig {
+            temperature: req.temperature,
+            max_output_tokens: req.max_output_tokens,
+            response_mime_type: if req.json_mode {
+                Some("application/json".to_string())
+            } else {
+                None
+            },
+        },
+    };
+
+    let resp = send_with_retry(|| {
+        http.post(&url)
+            .header("x-goog-api-key", api_key)
+            .json(&payload)
+    })
+    .await?;
+
+    let status = resp.status().as_u16();
+    if status >= 400 {
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| LlmError::Network(format_reqwest_error(&e)))?;
+        return Err(map_http_error("gemini", model, status, &body));
+    }
+
+    let mut full_text = String::new();
+    let mut prompt_tokens = 0u64;
+    let mut completion_tokens = 0u64;
+    let mut total_tokens = 0u64;
+
+    read_sse_stream(resp, |data| {
+        if let Ok(parsed) = serde_json::from_str::<GeminiResponse>(data) {
+            if let Some(cand) = parsed.candidates.into_iter().next() {
+                if let Some(content) = cand.content {
+                    for part in content.parts {
+                        if !part.text.is_empty() {
+                            full_text.push_str(&part.text);
+                            let _ = delta_tx.send(part.text);
+                        }
+                    }
+                }
+            }
+            if let Some(u) = parsed.usage_metadata {
+                prompt_tokens = u.prompt_token_count;
+                completion_tokens = u
+                    .candidates_token_count
+                    .saturating_add(u.thoughts_token_count);
+                total_tokens = if u.total_token_count > 0 {
+                    u.total_token_count
+                } else {
+                    prompt_tokens.saturating_add(completion_tokens)
+                };
+            }
+        }
+    })
+    .await?;
+
+    let trimmed = full_text.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(LlmError::EmptyResponse {
+            provider: "gemini".to_string(),
+        });
+    }
+
+    Ok(LlmResponse {
+        text: trimmed,
         prompt_tokens,
         completion_tokens,
         total_tokens,
@@ -406,5 +517,53 @@ mod tests {
             ids,
             vec!["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"]
         );
+    }
+
+    #[tokio::test]
+    async fn streams_gemini_sse_deltas_and_final_usage() {
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello \"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Rome!\"}]}}],\"usageMetadata\":{\"promptTokenCount\":50,\"candidatesTokenCount\":12,\"thoughtsTokenCount\":8,\"totalTokenCount\":70}}\n\n"
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1beta/models/gemini-2.5-flash:streamGenerateContent"))
+            .and(header("x-goog-api-key", "test-gemini-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(sse_body))
+            .mount(&server)
+            .await;
+
+        let req = LlmRequest {
+            system_prompt: "Speak as Cicero.".into(),
+            messages: vec![ChatTurn {
+                role: Role::User,
+                content: "Greet us".into(),
+            }],
+            temperature: 0.7,
+            max_output_tokens: 256,
+            json_mode: false,
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let resp = complete_stream(
+            &Client::new(),
+            &server.uri(),
+            "test-gemini-key",
+            "gemini-2.5-flash",
+            &req,
+            tx,
+        )
+        .await
+        .unwrap();
+
+        let mut chunks = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            chunks.push(c);
+        }
+        assert_eq!(chunks, vec!["Hello ", "Rome!"]);
+        assert_eq!(resp.text, "Hello Rome!");
+        assert_eq!(resp.prompt_tokens, 50);
+        assert_eq!(resp.completion_tokens, 20);
+        assert_eq!(resp.total_tokens, 70);
     }
 }

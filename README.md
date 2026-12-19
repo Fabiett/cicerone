@@ -32,6 +32,7 @@ flowchart LR
   - **Inline Bot (`@gif`-style)**: Type `@<bot_username> <question>` in **any** Telegram chat (even where Cicerone isn't a member) to pick from instant persona/debate cards (zero tokens burned while typing!) — Cicerone fills the chosen card in place with formatted HTML.
   - **One-shot `/ask`** (or `@mention`) gives a single clean answer without trapping you in an ongoing loop.
   - **Continuous `/chat`** starts a persistent multi-turn conversation (in DM or groups) until explicitly stopped with `/stop` (or `/chat off` / tapping **Stop Chat**).
+  - **Live Token Streaming**: Streams LLM tokens via SSE across Gemini, OpenAI/OpenRouter/compat, and Anthropic, updating Telegram messages in place with throttled HTML edits (including Inline Mode) and clean overflow chunking.
   - Clean **Telegram HTML formatting** (`<b>`, `<i>`, `<code>`, `<pre>`, `<blockquote>`) converted reliably from LLM Markdown with fence-aware chunking and plain-text fallback.
   - Maintains a bounded, privacy-respecting rolling buffer of group messages with speaker and reply-chain attribution.
   - **Consent-based context expansion (`/context ask`)**: Optionally starts minimal and asks explicit permission via inline buttons (`Allow N msgs` / `Allow All` / `No Thanks`) whenever earlier group messages look relevant — including cross-group requests in private DM (verified via Telegram `getChatMember`).

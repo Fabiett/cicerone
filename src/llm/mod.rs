@@ -8,6 +8,7 @@ use reqwest::{Client, RequestBuilder, Response};
 use std::error::Error as StdError;
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
@@ -256,6 +257,112 @@ impl LlmClient {
         }
     }
 
+    /// Streams tokens via SSE, forwarding text deltas over `delta_tx` as they arrive
+    /// and returning the full assembled text + final provider token usage.
+    pub async fn complete_stream(
+        &self,
+        provider: Provider,
+        api_key: &SecretApiKey,
+        model: &str,
+        custom_base_url: Option<&str>,
+        req: &LlmRequest,
+        delta_tx: UnboundedSender<String>,
+    ) -> Result<LlmResponse, LlmError> {
+        match provider {
+            Provider::Gemini => {
+                let base = custom_base_url
+                    .unwrap_or("https://generativelanguage.googleapis.com")
+                    .trim_end_matches('/');
+                gemini::complete_stream(&self.http, base, api_key.expose(), model, req, delta_tx)
+                    .await
+            }
+            Provider::OpenAi => {
+                let base = custom_base_url
+                    .unwrap_or("https://api.openai.com/v1")
+                    .trim_end_matches('/');
+                openai::complete_stream(
+                    &self.http,
+                    "openai",
+                    base,
+                    api_key.expose(),
+                    model,
+                    req,
+                    false,
+                    true,
+                    delta_tx,
+                )
+                .await
+            }
+            Provider::OpenRouter => {
+                let base = custom_base_url
+                    .unwrap_or("https://openrouter.ai/api/v1")
+                    .trim_end_matches('/');
+                openai::complete_stream(
+                    &self.http,
+                    "openrouter",
+                    base,
+                    api_key.expose(),
+                    model,
+                    req,
+                    true,
+                    true,
+                    delta_tx,
+                )
+                .await
+            }
+            Provider::OpenAiCompat => {
+                let base = custom_base_url
+                    .unwrap_or("https://api.openai.com/v1")
+                    .trim_end_matches('/');
+                match openai::complete_stream(
+                    &self.http,
+                    "openai_compat",
+                    base,
+                    api_key.expose(),
+                    model,
+                    req,
+                    false,
+                    false,
+                    delta_tx.clone(),
+                )
+                .await
+                {
+                    Ok(resp) => Ok(resp),
+                    Err(LlmError::ProviderError { status: 400, .. }) => {
+                        // Graceful fallback if custom OpenAI-compatible server doesn't support SSE streaming
+                        let resp = openai::complete(
+                            &self.http,
+                            "openai_compat",
+                            base,
+                            api_key.expose(),
+                            model,
+                            req,
+                            false,
+                        )
+                        .await?;
+                        let _ = delta_tx.send(resp.text.clone());
+                        Ok(resp)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Provider::Anthropic => {
+                let base = custom_base_url
+                    .unwrap_or("https://api.anthropic.com")
+                    .trim_end_matches('/');
+                anthropic::complete_stream(
+                    &self.http,
+                    base,
+                    api_key.expose(),
+                    model,
+                    req,
+                    delta_tx,
+                )
+                .await
+            }
+        }
+    }
+
     /// Queries the provider's live Models API using the user's API key.
     pub async fn list_models(
         &self,
@@ -386,6 +493,47 @@ where
                 .map_err(|e| LlmError::Network(format_reqwest_error(&e)))
         }
     }
+}
+
+/// Reads Server-Sent Events (`data: ...` lines) incrementally from a `reqwest::Response`,
+/// invoking `on_data` for every complete `data:` payload.
+pub(crate) async fn read_sse_stream<F>(mut resp: Response, mut on_data: F) -> Result<(), LlmError>
+where
+    F: FnMut(&str),
+{
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| LlmError::Network(format_reqwest_error(&e)))?
+    {
+        buf.extend_from_slice(&chunk);
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if let Some(payload) = trimmed.strip_prefix("data:") {
+                let data = payload.trim();
+                if !data.is_empty() {
+                    on_data(data);
+                }
+            }
+        }
+    }
+
+    if !buf.is_empty() {
+        let line = String::from_utf8_lossy(&buf);
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if let Some(payload) = trimmed.strip_prefix("data:") {
+            let data = payload.trim();
+            if !data.is_empty() {
+                on_data(data);
+            }
+        }
+    }
+
+    Ok(())
 }
 
 pub(crate) fn map_http_error(provider: &str, model: &str, status: u16, body: &str) -> LlmError {

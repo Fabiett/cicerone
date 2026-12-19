@@ -1,9 +1,10 @@
 use super::{
-    format_reqwest_error, map_http_error, send_with_retry, LlmError, LlmRequest, LlmResponse,
-    ModelInfo, Role,
+    format_reqwest_error, map_http_error, read_sse_stream, send_with_retry, LlmError, LlmRequest,
+    LlmResponse, ModelInfo, Role,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::UnboundedSender;
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -15,6 +16,30 @@ struct AnthropicRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     system: Option<String>,
     messages: Vec<AnthropicMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicStreamEvent {
+    #[serde(rename = "type")]
+    kind: String,
+    delta: Option<AnthropicStreamDelta>,
+    message: Option<AnthropicStreamMessage>,
+    usage: Option<AnthropicUsage>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicStreamDelta {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct AnthropicStreamMessage {
+    usage: Option<AnthropicUsage>,
 }
 
 #[derive(Serialize)]
@@ -77,6 +102,7 @@ pub async fn complete(
             Some(req.system_prompt.clone())
         },
         messages,
+        stream: None,
     };
 
     let resp = send_with_retry(|| {
@@ -134,6 +160,106 @@ pub async fn complete(
         prompt_tokens,
         completion_tokens,
         total_tokens,
+    })
+}
+
+pub async fn complete_stream(
+    http: &Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    req: &LlmRequest,
+    delta_tx: UnboundedSender<String>,
+) -> Result<LlmResponse, LlmError> {
+    let url = format!("{base_url}/v1/messages");
+
+    let messages = req
+        .messages
+        .iter()
+        .map(|turn| AnthropicMessage {
+            role: match turn.role {
+                Role::User => "user".to_string(),
+                Role::Assistant => "assistant".to_string(),
+            },
+            content: turn.content.clone(),
+        })
+        .collect();
+
+    let payload = AnthropicRequest {
+        model: model.to_string(),
+        max_tokens: req.max_output_tokens,
+        temperature: req.temperature,
+        system: if req.system_prompt.trim().is_empty() {
+            None
+        } else {
+            Some(req.system_prompt.clone())
+        },
+        messages,
+        stream: Some(true),
+    };
+
+    let resp = send_with_retry(|| {
+        http.post(&url)
+            .header("x-api-key", api_key)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .json(&payload)
+    })
+    .await?;
+
+    let status = resp.status().as_u16();
+    if status >= 400 {
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| LlmError::Network(format_reqwest_error(&e)))?;
+        return Err(map_http_error("anthropic", model, status, &body));
+    }
+
+    let mut full_text = String::new();
+    let mut prompt_tokens = 0u64;
+    let mut completion_tokens = 0u64;
+
+    read_sse_stream(resp, |data| {
+        if let Ok(ev) = serde_json::from_str::<AnthropicStreamEvent>(data) {
+            match ev.kind.as_str() {
+                "message_start" => {
+                    if let Some(u) = ev.message.and_then(|m| m.usage) {
+                        prompt_tokens = u.input_tokens;
+                    }
+                }
+                "content_block_delta" => {
+                    if let Some(d) = ev.delta {
+                        if d.kind == "text_delta" && !d.text.is_empty() {
+                            full_text.push_str(&d.text);
+                            let _ = delta_tx.send(d.text);
+                        }
+                    }
+                }
+                "message_delta" => {
+                    if let Some(u) = ev.usage {
+                        if u.output_tokens > 0 {
+                            completion_tokens = u.output_tokens;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await?;
+
+    let trimmed = full_text.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(LlmError::EmptyResponse {
+            provider: "anthropic".to_string(),
+        });
+    }
+
+    Ok(LlmResponse {
+        text: trimmed,
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: prompt_tokens.saturating_add(completion_tokens),
     })
 }
 
@@ -277,5 +403,60 @@ mod tests {
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "claude-sonnet-4-20250514");
         assert_eq!(models[0].display_name.as_deref(), Some("Claude Sonnet 4"));
+    }
+
+    #[tokio::test]
+    async fn streams_anthropic_sse_deltas_and_usage() {
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":75,\"output_tokens\":0}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Stay \"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"stoic.\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":14}}\n\n"
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("x-api-key", "sk-ant-test"))
+            .and(header("anthropic-version", ANTHROPIC_VERSION))
+            .respond_with(ResponseTemplate::new(200).set_body_string(sse_body))
+            .mount(&server)
+            .await;
+
+        let req = LlmRequest {
+            system_prompt: "Speak as Marcus Aurelius.".into(),
+            messages: vec![ChatTurn {
+                role: Role::User,
+                content: "Wisdom?".into(),
+            }],
+            temperature: 0.6,
+            max_output_tokens: 256,
+            json_mode: false,
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let resp = complete_stream(
+            &Client::new(),
+            &server.uri(),
+            "sk-ant-test",
+            "claude-sonnet-4-20250514",
+            &req,
+            tx,
+        )
+        .await
+        .unwrap();
+
+        let mut chunks = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            chunks.push(c);
+        }
+        assert_eq!(chunks, vec!["Stay ", "stoic."]);
+        assert_eq!(resp.text, "Stay stoic.");
+        assert_eq!(resp.prompt_tokens, 75);
+        assert_eq!(resp.completion_tokens, 14);
+        assert_eq!(resp.total_tokens, 89);
     }
 }

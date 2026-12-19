@@ -1,8 +1,8 @@
 use crate::bot::admin::handle_admin_callback;
 use crate::bot::context::handle_context_callback;
 use crate::bot::handlers::{
-    decode_model_callback, execute_llm_for_user, execute_poll_action, format_user_display,
-    resolve_style, send_html_reply, send_key_required_prompt, send_markdown_reply,
+    decode_model_callback, execute_llm_streaming, execute_poll_action, format_user_display,
+    resolve_style, send_html_reply, send_key_required_prompt,
 };
 use crate::bot::inline::{decode_inline_id, fulfill_inline_generation};
 use crate::bot::AppState;
@@ -276,20 +276,19 @@ pub async fn handle_callback(
                 json_mode: false,
             };
 
-            if let Some(reply) = execute_llm_for_user(
+            let _ = execute_llm_streaming(
                 &bot,
                 chat_id,
                 Some(msg_id),
+                chat.chat_type == "private",
                 &state,
                 &user,
                 cmd_name,
                 persona.key_name(),
                 req,
+                false,
             )
-            .await?
-            {
-                send_markdown_reply(&bot, chat_id, Some(msg_id), &reply).await?;
-            }
+            .await?;
         }
         "watch:poll" => {
             execute_poll_action(

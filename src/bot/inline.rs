@@ -465,18 +465,75 @@ pub async fn fulfill_inline_generation(
         json_mode: false,
     };
 
+    let q_short: String = query_text.chars().take(240).collect();
+    let header = format!("<blockquote>{}</blockquote>\n\n", escape_html(&q_short));
+    let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+    let edit_bot = bot.clone();
+    let edit_imid = inline_message_id.to_string();
+    let edit_header = header.clone();
+    let editor_handle = tokio::spawn(async move {
+        let mut accumulated = String::new();
+        let mut last_sent_len = 0usize;
+        let mut min_interval = Duration::from_millis(1500);
+        let mut last_edit = Instant::now() - min_interval;
+        let mut dirty = false;
+
+        loop {
+            let sleep_dur = min_interval.saturating_sub(last_edit.elapsed());
+            tokio::select! {
+                maybe_delta = delta_rx.recv() => {
+                    match maybe_delta {
+                        Some(delta) => {
+                            accumulated.push_str(&delta);
+                            dirty = true;
+                            let new_chars = accumulated.len().saturating_sub(last_sent_len);
+                            if last_edit.elapsed() >= min_interval && new_chars >= 28 {
+                                if let Err(backoff) = push_inline_preview(&edit_bot, &edit_imid, &edit_header, &accumulated).await {
+                                    if backoff {
+                                        min_interval = (min_interval + Duration::from_millis(750)).min(Duration::from_secs(5));
+                                    }
+                                }
+                                last_sent_len = accumulated.len();
+                                last_edit = Instant::now();
+                                dirty = false;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                _ = tokio::time::sleep(sleep_dur), if dirty => {
+                    let new_chars = accumulated.len().saturating_sub(last_sent_len);
+                    if new_chars >= 12 {
+                        if let Err(backoff) = push_inline_preview(&edit_bot, &edit_imid, &edit_header, &accumulated).await {
+                            if backoff {
+                                min_interval = (min_interval + Duration::from_millis(750)).min(Duration::from_secs(5));
+                            }
+                        }
+                        last_sent_len = accumulated.len();
+                    }
+                    last_edit = Instant::now();
+                    dirty = false;
+                }
+            }
+        }
+    });
+
     let started = Instant::now();
     let result = state
         .llm
-        .complete(
+        .complete_stream(
             provider,
             &decrypted_key.api_key,
             &model,
             decrypted_key.custom_base_url.as_deref(),
             &req,
+            delta_tx,
         )
         .await;
     let latency_ms = started.elapsed().as_millis() as i64;
+
+    let _ = editor_handle.await;
 
     match result {
         Ok(resp) => {
@@ -505,13 +562,11 @@ pub async fn fulfill_inline_generation(
                 })
                 .await;
 
-            let q_short: String = query_text.chars().take(240).collect();
             let body_html = markdown_to_telegram_html(&resp.text);
             let mode_label = match mode {
                 InlineModeKind::Ask => persona.display_name().to_string(),
                 InlineModeKind::Debate => format!("{} · Debate", persona.display_name()),
             };
-            let header = format!("<blockquote>{}</blockquote>\n\n", escape_html(&q_short));
             let footer = format!("\n\n<i>— Cicerone · {}</i>", escape_html(&mode_label));
 
             // Keep combined HTML safely under Telegram's 4096-character single-message limit
@@ -600,6 +655,52 @@ async fn resolve_inline_key(
         }
     }
     None
+}
+
+async fn push_inline_preview(
+    bot: &Bot,
+    inline_message_id: &str,
+    header: &str,
+    accumulated: &str,
+) -> Result<(), bool> {
+    let trimmed = accumulated.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let preview_md: String = if trimmed.chars().count() > 3000 {
+        let slice: String = trimmed.chars().take(3000).collect();
+        format!("{slice}…")
+    } else {
+        trimmed.to_string()
+    };
+
+    let body_html = markdown_to_telegram_html(&preview_md);
+    let preview_html = format!("{header}{body_html} ▍");
+    let res = if preview_html.chars().count() <= 4000 {
+        bot.edit_message_text_inline(inline_message_id, &preview_html)
+            .parse_mode(ParseMode::Html)
+            .await
+    } else {
+        bot.edit_message_text_inline(inline_message_id, format!("{preview_md} ▍"))
+            .await
+    };
+
+    match res {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let s = err.to_string();
+            if s.contains("message is not modified") {
+                return Ok(());
+            }
+            if s.contains("Too Many Requests") || s.contains("RetryAfter") {
+                return Err(true);
+            }
+            let _ = bot
+                .edit_message_text_inline(inline_message_id, format!("{preview_md} ▍"))
+                .await;
+            Err(false)
+        }
+    }
 }
 
 async fn edit_inline_html(bot: &Bot, inline_message_id: &str, html: &str) {

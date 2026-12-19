@@ -234,6 +234,22 @@ pub fn extract_context_request(raw: &str) -> (String, Option<ContextPermissionRe
     )
 }
 
+/// Strips any completed or in-progress `[[NEED_CONTEXT...` suffix during live token streaming
+/// so internal markers never flicker on screen while tokens arrive.
+pub fn strip_partial_context_marker(raw: &str) -> &str {
+    if let Some(idx) = raw.find("[[") {
+        let tail = &raw[idx..];
+        let upper = tail.to_ascii_uppercase();
+        if upper.starts_with("[[NEED_CONTEXT")
+            || "[[NEED_CONTEXT".starts_with(&upper)
+            || upper.starts_with("[[ NEED_CONTEXT")
+        {
+            return raw[..idx].trim_end();
+        }
+    }
+    raw
+}
+
 /// Detects likely accidentally pasted API keys in group chats so we never buffer them and warn the user.
 pub fn looks_like_leaked_api_key(text: &str) -> bool {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
@@ -289,5 +305,14 @@ mod tests {
         let req2 = req2.unwrap();
         assert_eq!(req2.requested_count, 30);
         assert_eq!(req2.target_chat_id, Some(-100123456));
+
+        assert_eq!(
+            strip_partial_context_marker("Hello world\n[[NEED_CON"),
+            "Hello world"
+        );
+        assert_eq!(
+            strip_partial_context_marker("Regular [brackets] stay"),
+            "Regular [brackets] stay"
+        );
     }
 }

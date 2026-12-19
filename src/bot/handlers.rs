@@ -6,20 +6,21 @@ use crate::db::{
     ChatRecord, DecryptedApiKey, NewErrorLog, NewUsageRecord, UserGroupSummary, UserRecord,
     UserUsageReport,
 };
-use crate::format::{escape_html, render_markdown_chunks};
+use crate::format::{escape_html, markdown_to_telegram_html, render_markdown_chunks};
 use crate::llm::{pricing, ChatTurn, LlmRequest, ModelInfo, Provider, Role};
 use crate::personas::{build_system_prompt, parse_inline_overrides, Persona, Tone};
 use crate::prompts::{
     dm_cross_group_permission_directive, extract_context_request, format_transcript,
-    group_context_permission_directive, looks_like_leaked_api_key, PollSpec, DIRECTIVE_ASK_DM,
-    DIRECTIVE_ASK_GROUP, DIRECTIVE_CHAT_CONTINUOUS, DIRECTIVE_DEBATE, DIRECTIVE_FALLACY,
-    DIRECTIVE_MEDIATE, DIRECTIVE_POLL, DIRECTIVE_RECAP, DIRECTIVE_STEELMAN, DIRECTIVE_VERDICT,
+    group_context_permission_directive, looks_like_leaked_api_key, strip_partial_context_marker,
+    ContextPermissionRequest, PollSpec, DIRECTIVE_ASK_DM, DIRECTIVE_ASK_GROUP,
+    DIRECTIVE_CHAT_CONTINUOUS, DIRECTIVE_DEBATE, DIRECTIVE_FALLACY, DIRECTIVE_MEDIATE,
+    DIRECTIVE_POLL, DIRECTIVE_RECAP, DIRECTIVE_STEELMAN, DIRECTIVE_VERDICT,
 };
 use crate::tension::evaluate_tension;
 use chrono::{Duration, Utc};
 use std::sync::Arc;
-use std::time::Instant;
-use teloxide::payloads::SendMessageSetters;
+use std::time::{Duration as StdDuration, Instant};
+use teloxide::payloads::{EditMessageTextSetters, SendMessageSetters};
 use teloxide::prelude::*;
 use teloxide::types::{
     ChatAction, InlineKeyboardButton, InlineKeyboardMarkup, MessageId, ParseMode, ReplyParameters,
@@ -2002,22 +2003,20 @@ async fn handle_ask(
         json_mode: false,
     };
 
-    if let Some(reply_body) = execute_llm_for_user(
+    if let Some((_visible, maybe_ctx_req)) = execute_llm_streaming(
         bot,
         msg.chat.id,
         Some(msg.id),
+        is_private,
         state,
         user,
         "/ask",
         persona.key_name(),
         req,
+        true,
     )
     .await?
     {
-        let (visible, maybe_ctx_req) = extract_context_request(&reply_body);
-        if !visible.is_empty() {
-            send_markdown_reply(bot, msg.chat.id, Some(msg.id), &visible).await?;
-        }
         if let Some(ctx_req) = maybe_ctx_req {
             maybe_prompt_for_context(
                 bot,
@@ -2185,21 +2184,21 @@ async fn handle_continuous_chat_turn(
         json_mode: false,
     };
 
-    if let Some(reply_body) = execute_llm_for_user(
+    if let Some((visible, maybe_ctx_req)) = execute_llm_streaming(
         bot,
         msg.chat.id,
         Some(msg.id),
+        is_private,
         state,
         user,
         "/chat",
         persona.key_name(),
         req,
+        true,
     )
     .await?
     {
-        let (visible, maybe_ctx_req) = extract_context_request(&reply_body);
         if !visible.is_empty() {
-            send_markdown_reply(bot, msg.chat.id, Some(msg.id), &visible).await?;
             let _ = state
                 .db
                 .push_buffered_message(
@@ -2379,20 +2378,19 @@ pub async fn handle_group_analysis(
         json_mode: false,
     };
 
-    if let Some(reply_body) = execute_llm_for_user(
+    let _ = execute_llm_streaming(
         bot,
         msg.chat.id,
         Some(msg.id),
+        msg.chat.is_private(),
         state,
         user,
         command_name,
         persona.key_name(),
         req,
+        false,
     )
-    .await?
-    {
-        send_markdown_reply(bot, msg.chat.id, Some(msg.id), &reply_body).await?;
-    }
+    .await?;
 
     Ok(())
 }
@@ -2456,20 +2454,19 @@ async fn handle_steelman(
         json_mode: false,
     };
 
-    if let Some(reply_body) = execute_llm_for_user(
+    let _ = execute_llm_streaming(
         bot,
         msg.chat.id,
         Some(msg.id),
+        msg.chat.is_private(),
         state,
         user,
         "/steelman",
         persona.key_name(),
         req,
+        false,
     )
-    .await?
-    {
-        send_markdown_reply(bot, msg.chat.id, Some(msg.id), &reply_body).await?;
-    }
+    .await?;
 
     Ok(())
 }
@@ -2613,7 +2610,343 @@ pub async fn execute_poll_action(
     Ok(())
 }
 
-/// Core gated LLM executor shared by slash commands, continuous chat, and inline callbacks.
+/// Live-streaming LLM executor: posts an initial placeholder message and throttles
+/// `editMessageText` updates as SSE tokens arrive, followed by a clean final HTML render
+/// (and follow-up chunks if the response exceeds Telegram's 4096-char single-message cap).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_llm_streaming(
+    bot: &Bot,
+    chat_id: ChatId,
+    reply_to: Option<MessageId>,
+    is_private: bool,
+    state: &Arc<AppState>,
+    user: &UserRecord,
+    command: &str,
+    persona_name: &str,
+    req: LlmRequest,
+    allow_context_marker: bool,
+) -> ResponseResult<Option<(String, Option<ContextPermissionRequest>)>> {
+    let Some((provider, model, decrypted_key)) =
+        resolve_user_active_key(bot, chat_id, reply_to, state, user).await?
+    else {
+        return Ok(None);
+    };
+
+    if let Err(wait_secs) = state
+        .rate_limiter
+        .check_and_record(user.telegram_user_id, chat_id.0)
+        .await
+    {
+        send_html_reply(
+            bot,
+            chat_id,
+            reply_to,
+            &format!("⏳ Rate limit reached. Please wait <b>{wait_secs}s</b> before trying again."),
+            None,
+        )
+        .await?;
+        return Ok(None);
+    }
+
+    let effective_budget = if user.daily_token_budget > 0 {
+        user.daily_token_budget
+    } else {
+        state.config.default_daily_token_budget
+    };
+    if effective_budget > 0 {
+        let used_24h = state
+            .db
+            .get_user_daily_tokens(user.telegram_user_id)
+            .await
+            .unwrap_or(0);
+        if used_24h >= effective_budget {
+            send_html_reply(
+                bot,
+                chat_id,
+                reply_to,
+                &format!(
+                    "🛑 <b>Daily token budget reached</b> (<code>{}</code> / <code>{}</code> tokens in the last 24h).\nAdjust with <code>/setbudget</code>.",
+                    format_int(used_24h),
+                    format_int(effective_budget)
+                ),
+                None,
+            )
+            .await?;
+            return Ok(None);
+        }
+    }
+
+    // Send initial placeholder message so we can edit it live as tokens arrive
+    let mut placeholder_req = bot
+        .send_message(chat_id, "🏛 <i>Cicerone is thinking…</i>")
+        .parse_mode(ParseMode::Html);
+    if let Some(rid) = reply_to {
+        placeholder_req = placeholder_req.reply_parameters(ReplyParameters::new(rid));
+    }
+    let placeholder = placeholder_req.await?;
+    let placeholder_id = placeholder.id;
+
+    let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+    let edit_bot = bot.clone();
+    let editor_handle = tokio::spawn(async move {
+        let mut accumulated = String::new();
+        let mut last_sent_len = 0usize;
+        let mut min_interval = if is_private {
+            StdDuration::from_millis(900)
+        } else {
+            StdDuration::from_millis(1600)
+        };
+        let mut last_edit = Instant::now() - min_interval;
+        let mut dirty = false;
+
+        loop {
+            let sleep_dur = min_interval.saturating_sub(last_edit.elapsed());
+            tokio::select! {
+                maybe_delta = delta_rx.recv() => {
+                    match maybe_delta {
+                        Some(delta) => {
+                            accumulated.push_str(&delta);
+                            dirty = true;
+                            let new_chars = accumulated.len().saturating_sub(last_sent_len);
+                            if last_edit.elapsed() >= min_interval && new_chars >= 24 {
+                                if let Err(backoff) = push_live_preview(&edit_bot, chat_id, placeholder_id, &accumulated).await {
+                                    if backoff {
+                                        min_interval = (min_interval + StdDuration::from_millis(750)).min(StdDuration::from_secs(5));
+                                    }
+                                }
+                                last_sent_len = accumulated.len();
+                                last_edit = Instant::now();
+                                dirty = false;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                _ = tokio::time::sleep(sleep_dur), if dirty => {
+                    let new_chars = accumulated.len().saturating_sub(last_sent_len);
+                    if new_chars >= 12 {
+                        if let Err(backoff) = push_live_preview(&edit_bot, chat_id, placeholder_id, &accumulated).await {
+                            if backoff {
+                                min_interval = (min_interval + StdDuration::from_millis(750)).min(StdDuration::from_secs(5));
+                            }
+                        }
+                        last_sent_len = accumulated.len();
+                    }
+                    last_edit = Instant::now();
+                    dirty = false;
+                }
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let result = state
+        .llm
+        .complete_stream(
+            provider,
+            &decrypted_key.api_key,
+            &model,
+            decrypted_key.custom_base_url.as_deref(),
+            &req,
+            delta_tx,
+        )
+        .await;
+    let latency_ms = started.elapsed().as_millis() as i64;
+
+    // Ensure the live editor has stopped before applying the final polished edit
+    let _ = editor_handle.await;
+
+    match result {
+        Ok(resp) => {
+            let cost = pricing::estimate_cost_usd(
+                provider.as_str(),
+                &model,
+                resp.prompt_tokens,
+                resp.completion_tokens,
+            );
+            if let Err(err) = state
+                .db
+                .record_usage(&NewUsageRecord {
+                    telegram_user_id: user.telegram_user_id,
+                    telegram_chat_id: chat_id.0,
+                    command: command.to_string(),
+                    provider: provider.as_str().to_string(),
+                    model: model.clone(),
+                    persona: persona_name.to_string(),
+                    prompt_tokens: resp.prompt_tokens as i64,
+                    completion_tokens: resp.completion_tokens as i64,
+                    total_tokens: resp.total_tokens as i64,
+                    estimated_cost_usd: cost,
+                    latency_ms,
+                    status: "ok".to_string(),
+                    error_code: None,
+                })
+                .await
+            {
+                tracing::error!(error = %err, "Failed to record token usage");
+            }
+
+            let (visible, ctx_req) = if allow_context_marker {
+                extract_context_request(&resp.text)
+            } else {
+                (resp.text.clone(), None)
+            };
+
+            if visible.is_empty() {
+                let _ = bot.delete_message(chat_id, placeholder_id).await;
+            } else {
+                finalize_streamed_message(bot, chat_id, placeholder_id, &visible).await?;
+            }
+
+            Ok(Some((visible, ctx_req)))
+        }
+        Err(err) => {
+            let code = err.error_code();
+            let _ = state
+                .db
+                .record_usage(&NewUsageRecord {
+                    telegram_user_id: user.telegram_user_id,
+                    telegram_chat_id: chat_id.0,
+                    command: command.to_string(),
+                    provider: provider.as_str().to_string(),
+                    model: model.clone(),
+                    persona: persona_name.to_string(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_tokens: 0,
+                    estimated_cost_usd: 0.0,
+                    latency_ms,
+                    status: "error".to_string(),
+                    error_code: Some(code.to_string()),
+                })
+                .await;
+            let _ = state
+                .db
+                .record_error_log(&NewErrorLog {
+                    level: "error".to_string(),
+                    source: "llm".to_string(),
+                    error_code: Some(code.to_string()),
+                    telegram_user_id: Some(user.telegram_user_id),
+                    telegram_chat_id: Some(chat_id.0),
+                    command: Some(command.to_string()),
+                    provider: Some(provider.as_str().to_string()),
+                    model: Some(model.clone()),
+                    message: err.to_string(),
+                })
+                .await;
+            tracing::warn!(
+                user_id = user.telegram_user_id,
+                provider = provider.as_str(),
+                model = %model,
+                error_code = code,
+                error = %err,
+                "LLM streaming call failed"
+            );
+            let html = format!(
+                "❌ <b>Provider error</b>\n<blockquote>{}</blockquote>",
+                escape_html(&err.to_string())
+            );
+            if bot
+                .edit_message_text(chat_id, placeholder_id, &html)
+                .parse_mode(ParseMode::Html)
+                .await
+                .is_err()
+            {
+                let _ = bot
+                    .edit_message_text(chat_id, placeholder_id, format!("❌ {err}"))
+                    .await;
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Sends an intermediate throttled preview frame during streaming.
+/// Returns `Err(true)` if Telegram asked to slow down (429 / RetryAfter).
+async fn push_live_preview(
+    bot: &Bot,
+    chat_id: ChatId,
+    msg_id: MessageId,
+    accumulated: &str,
+) -> Result<(), bool> {
+    let clean = strip_partial_context_marker(accumulated).trim();
+    if clean.is_empty() {
+        return Ok(());
+    }
+    let preview_md: String = if clean.chars().count() > 3300 {
+        let slice: String = clean.chars().take(3300).collect();
+        format!("{slice}…")
+    } else {
+        clean.to_string()
+    };
+
+    let preview_html = format!("{} ▍", markdown_to_telegram_html(&preview_md));
+    let res = if preview_html.chars().count() <= 4000 {
+        bot.edit_message_text(chat_id, msg_id, &preview_html)
+            .parse_mode(ParseMode::Html)
+            .await
+    } else {
+        bot.edit_message_text(chat_id, msg_id, format!("{preview_md} ▍"))
+            .await
+    };
+
+    match res {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let s = err.to_string();
+            if s.contains("message is not modified") {
+                return Ok(());
+            }
+            if s.contains("Too Many Requests") || s.contains("RetryAfter") {
+                return Err(true);
+            }
+            // Retry intermediate frame as plain text if partial Markdown produced invalid HTML
+            let _ = bot
+                .edit_message_text(chat_id, msg_id, format!("{preview_md} ▍"))
+                .await;
+            Err(false)
+        }
+    }
+}
+
+/// Finalizes the streamed placeholder message with full HTML formatting and sends any
+/// >3400-char overflow chunks cleanly as follow-up messages.
+async fn finalize_streamed_message(
+    bot: &Bot,
+    chat_id: ChatId,
+    placeholder_id: MessageId,
+    markdown: &str,
+) -> ResponseResult<()> {
+    let chunks = render_markdown_chunks(markdown, 3400);
+    for (idx, (html_chunk, plain_fallback)) in chunks.into_iter().enumerate() {
+        if idx == 0 {
+            if let Err(err) = bot
+                .edit_message_text(chat_id, placeholder_id, &html_chunk)
+                .parse_mode(ParseMode::Html)
+                .await
+            {
+                let err_str = err.to_string();
+                if !err_str.contains("message is not modified") {
+                    tracing::warn!(error = %err, "Final HTML edit failed; retrying as plain text");
+                    let _ = bot
+                        .edit_message_text(chat_id, placeholder_id, &plain_fallback)
+                        .await;
+                }
+            }
+        } else if let Err(err) = bot
+            .send_message(chat_id, &html_chunk)
+            .parse_mode(ParseMode::Html)
+            .await
+        {
+            tracing::warn!(error = %err, chunk_idx = idx, "Overflow HTML chunk rejected; falling back to plain text");
+            bot.send_message(chat_id, &plain_fallback).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Core gated non-streaming LLM executor (used for JSON-structured `/poll`).
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_llm_for_user(
     bot: &Bot,

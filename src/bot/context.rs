@@ -1,4 +1,4 @@
-use crate::bot::handlers::{execute_llm_for_user, send_html_reply, send_markdown_reply};
+use crate::bot::handlers::{execute_llm_streaming, send_html_reply};
 use crate::bot::AppState;
 use crate::db::UserRecord;
 use crate::format::escape_html;
@@ -275,20 +275,20 @@ async fn fulfill_with_approved_context(
         json_mode: false,
     };
 
-    if let Some(reply_body) = execute_llm_for_user(
+    let is_private = pending.reply_chat_id > 0;
+    let _ = execute_llm_streaming(
         bot,
         chat_id,
         pending.reply_to_msg_id,
+        is_private,
         state,
         user,
         &pending.command,
         pending.persona.key_name(),
         req,
+        false,
     )
-    .await?
-    {
-        send_markdown_reply(bot, chat_id, pending.reply_to_msg_id, &reply_body).await?;
-    }
+    .await?;
 
     Ok(())
 }
