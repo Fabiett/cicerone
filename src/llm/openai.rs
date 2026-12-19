@@ -1,4 +1,7 @@
-use super::{map_http_error, LlmError, LlmRequest, LlmResponse, ModelInfo, Role};
+use super::{
+    format_reqwest_error, map_http_error, send_with_retry, LlmError, LlmRequest, LlmResponse,
+    ModelInfo, Role,
+};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
@@ -93,21 +96,20 @@ pub async fn complete(
         },
     };
 
-    let mut builder = http.post(&url).bearer_auth(api_key).json(&payload);
-    if is_openrouter {
-        builder = builder.header("X-Title", "Cicerone Telegram Bot");
-    }
-
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| LlmError::Network(e.to_string()))?;
+    let resp = send_with_retry(|| {
+        let mut builder = http.post(&url).bearer_auth(api_key).json(&payload);
+        if is_openrouter {
+            builder = builder.header("X-Title", "Cicerone Telegram Bot");
+        }
+        builder
+    })
+    .await?;
 
     let status = resp.status().as_u16();
     let body = resp
         .text()
         .await
-        .map_err(|e| LlmError::Network(e.to_string()))?;
+        .map_err(|e| LlmError::Network(format_reqwest_error(&e)))?;
 
     if status >= 400 {
         return Err(map_http_error(provider_name, model, status, &body));
@@ -177,18 +179,13 @@ pub async fn list_models(
     filter_openai_chat: bool,
 ) -> Result<Vec<ModelInfo>, LlmError> {
     let url = format!("{base_url}/models");
-    let resp = http
-        .get(&url)
-        .bearer_auth(api_key)
-        .send()
-        .await
-        .map_err(|e| LlmError::Network(e.to_string()))?;
+    let resp = send_with_retry(|| http.get(&url).bearer_auth(api_key)).await?;
 
     let status = resp.status().as_u16();
     let body = resp
         .text()
         .await
-        .map_err(|e| LlmError::Network(e.to_string()))?;
+        .map_err(|e| LlmError::Network(format_reqwest_error(&e)))?;
 
     if status >= 400 {
         return Err(map_http_error(provider_name, "models", status, &body));
@@ -276,12 +273,7 @@ pub async fn validate_key(
     api_key: &str,
 ) -> Result<(), LlmError> {
     let url = format!("{base_url}/models");
-    let resp = http
-        .get(&url)
-        .bearer_auth(api_key)
-        .send()
-        .await
-        .map_err(|e| LlmError::Network(e.to_string()))?;
+    let resp = send_with_retry(|| http.get(&url).bearer_auth(api_key)).await?;
 
     let status = resp.status().as_u16();
     if status >= 400 {

@@ -175,6 +175,50 @@
     .muted { color: var(--muted); font-size: 0.78rem; }
     .empty { color: var(--muted); text-align: center; padding: 24px 0; font-size: 0.88rem; }
     .table-scroll { overflow-x: auto; }
+    .tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 18px;
+    }
+    .tab-btn {
+      padding: 8px 14px;
+      font-weight: 600;
+    }
+    .badge {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      background: rgba(248,81,73,0.22);
+      color: var(--err);
+    }
+    .hidden { display: none; }
+    .err-msg {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.78rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: #ffb4ae;
+      max-width: 520px;
+    }
+    .err-toolbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    input[type="search"] {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 0.84rem;
+      min-width: 220px;
+    }
   </style>
 </head>
 <body>
@@ -193,6 +237,12 @@
       </div>
     </header>
 
+    <nav class="tabs">
+      <button id="tabTelemetry" class="tab-btn active">📊 Token Telemetry</button>
+      <button id="tabErrors" class="tab-btn">🚨 Admin Error Log<span id="errCountBadge" class="badge hidden">0</span></button>
+    </nav>
+
+    <div id="telemetryView">
     <section class="kpis">
       <div class="card">
         <div class="kpi-label">Total Tokens</div>
@@ -252,10 +302,26 @@
       <h2>Recent LLM Invocations</h2>
       <div class="table-scroll" id="recentTable"></div>
     </section>
+    </div>
+
+    <div id="errorsView" class="hidden">
+      <section class="card">
+        <div class="err-toolbar">
+          <h2 style="margin:0;">🚨 Admin Error Log</h2>
+          <div class="controls">
+            <input type="search" id="errSearch" placeholder="Filter by code, model, user, message..." />
+            <button id="clearErrBtn">🧹 Clear Logs</button>
+          </div>
+        </div>
+        <div class="table-scroll" id="errorsTable"></div>
+      </section>
+    </div>
   </div>
 
   <script>
     let currentRange = "7d";
+    let currentTab = window.location.pathname.startsWith("/admin/errors") ? "errors" : "telemetry";
+    let cachedErrors = [];
     const fmtNum = (n) => Number(n || 0).toLocaleString();
     const fmtUsd = (n) => "$" + Number(n || 0).toFixed(4);
     const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;" }[c]));
@@ -368,16 +434,77 @@
         </table>`;
     }
 
+    function renderErrors(rows) {
+      const el = document.getElementById("errorsTable");
+      const badge = document.getElementById("errCountBadge");
+      const q = (document.getElementById("errSearch").value || "").trim().toLowerCase();
+
+      if (rows && rows.length > 0) {
+        badge.textContent = String(rows.length);
+        badge.classList.remove("hidden");
+      } else {
+        badge.classList.add("hidden");
+      }
+
+      const filtered = (rows || []).filter((r) => {
+        if (!q) return true;
+        const hay = `${r.error_code || ""} ${r.source || ""} ${r.command || ""} ${r.provider || ""} ${r.model || ""} ${r.user_display || ""} ${r.message || ""}`.toLowerCase();
+        return hay.includes(q);
+      });
+
+      if (filtered.length === 0) {
+        el.innerHTML = '<div class="empty">No matching error logs.</div>';
+        return;
+      }
+
+      const body = filtered.map((r) => {
+        const ts = (r.created_at || "").replace("T", " ").slice(0, 19);
+        const who = r.user_username
+          ? `${r.user_display || r.telegram_user_id} (@${r.user_username})`
+          : (r.user_display || (r.telegram_user_id ? String(r.telegram_user_id) : "—"));
+        const chat = r.chat_title || (r.telegram_chat_id === 0 ? "Inline Mode" : (r.telegram_chat_id ? String(r.telegram_chat_id) : "—"));
+        const target = r.provider ? `${r.provider}${r.model ? "/" + r.model : ""}` : "—";
+        const code = r.error_code || r.level || "error";
+        return `
+          <tr>
+            <td class="muted">${esc(ts)}</td>
+            <td><span class="pill pill-err">${esc(code)}</span><div class="muted">${esc(r.source || "")}</div></td>
+            <td>${esc(who)}<div class="muted">${esc(chat)}</div></td>
+            <td>${esc(r.command || "—")}<div class="muted">${esc(target)}</div></td>
+            <td><div class="err-msg">${esc(r.message)}</div></td>
+          </tr>`;
+      }).join("");
+
+      el.innerHTML = `
+        <table>
+          <thead>
+            <tr>
+              <th>UTC Time</th><th>Code / Source</th><th>User / Chat</th><th>Command / Model</th><th>Error Details</th>
+            </tr>
+          </thead>
+          <tbody>${body}</tbody>
+        </table>`;
+    }
+
+    function setTab(tab) {
+      currentTab = tab;
+      document.getElementById("tabTelemetry").classList.toggle("active", tab === "telemetry");
+      document.getElementById("tabErrors").classList.toggle("active", tab === "errors");
+      document.getElementById("telemetryView").classList.toggle("hidden", tab !== "telemetry");
+      document.getElementById("errorsView").classList.toggle("hidden", tab !== "errors");
+    }
+
     async function loadAll() {
       try {
-        const [ov, ts, users, models, cmds, chats, recent] = await Promise.all([
+        const [ov, ts, users, models, cmds, chats, recent, errors] = await Promise.all([
           fetchJson(`/api/stats/overview?range=${currentRange}`),
           fetchJson(`/api/stats/timeseries?range=${currentRange}`),
           fetchJson(`/api/stats/breakdown?by=user&range=${currentRange}`),
           fetchJson(`/api/stats/breakdown?by=model&range=${currentRange}`),
           fetchJson(`/api/stats/breakdown?by=command&range=${currentRange}`),
           fetchJson(`/api/stats/breakdown?by=chat&range=${currentRange}`),
-          fetchJson(`/api/stats/recent?limit=50`)
+          fetchJson(`/api/stats/recent?limit=50`),
+          fetchJson(`/api/admin/errors?limit=100`)
         ]);
 
         document.getElementById("kpiTotal").textContent = fmtNum(ov.total_tokens);
@@ -394,6 +521,8 @@
         renderBreakdown("byCommand", cmds);
         renderBreakdown("byChat", chats);
         renderRecent(recent);
+        cachedErrors = errors;
+        renderErrors(cachedErrors);
 
         document.getElementById("statusLine").textContent =
           `Updated ${new Date().toLocaleTimeString()} · Metadata Only (Zero Message Content)`;
@@ -401,6 +530,15 @@
         document.getElementById("statusLine").textContent = `Error loading telemetry: ${err.message}`;
       }
     }
+
+    document.getElementById("tabTelemetry").addEventListener("click", () => setTab("telemetry"));
+    document.getElementById("tabErrors").addEventListener("click", () => setTab("errors"));
+    document.getElementById("errSearch").addEventListener("input", () => renderErrors(cachedErrors));
+    document.getElementById("clearErrBtn").addEventListener("click", async () => {
+      if (!confirm("Clear all stored admin error logs?")) return;
+      await fetch("/api/admin/errors/clear", { method: "POST" });
+      loadAll();
+    });
 
     document.querySelectorAll("button[data-range]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -412,6 +550,7 @@
     });
     document.getElementById("refreshBtn").addEventListener("click", loadAll);
 
+    setTab(currentTab);
     loadAll();
     setInterval(loadAll, 30000);
   </script>

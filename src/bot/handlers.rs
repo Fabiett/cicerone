@@ -3,7 +3,8 @@ use crate::bot::commands::{parse_command, Command};
 use crate::bot::context::{send_context_permission_prompt, PendingContextRequest};
 use crate::bot::AppState;
 use crate::db::{
-    ChatRecord, DecryptedApiKey, NewUsageRecord, UserGroupSummary, UserRecord, UserUsageReport,
+    ChatRecord, DecryptedApiKey, NewErrorLog, NewUsageRecord, UserGroupSummary, UserRecord,
+    UserUsageReport,
 };
 use crate::format::{escape_html, render_markdown_chunks};
 use crate::llm::{pricing, ChatTurn, LlmRequest, ModelInfo, Provider, Role};
@@ -430,6 +431,20 @@ async fn handle_setkey(
         .validate_key(provider, raw_key, custom_base_url)
         .await
     {
+        let _ = state
+            .db
+            .record_error_log(&NewErrorLog {
+                level: "warn".to_string(),
+                source: "setkey".to_string(),
+                error_code: Some(err.error_code().to_string()),
+                telegram_user_id: Some(user.telegram_user_id),
+                telegram_chat_id: Some(msg.chat.id.0),
+                command: Some("/setkey".to_string()),
+                provider: Some(provider.as_str().to_string()),
+                model: None,
+                message: err.to_string(),
+            })
+            .await;
         let html = format!(
             "❌ Could not validate your <code>{}</code> key:\n<blockquote>{}</blockquote>",
             escape_html(provider.as_str()),
@@ -836,6 +851,20 @@ async fn show_live_model_picker(
         ),
         Err(err) => {
             tracing::warn!(provider = provider.as_str(), error = %err, "Live model listing failed; falling back to curated defaults");
+            let _ = state
+                .db
+                .record_error_log(&NewErrorLog {
+                    level: "warn".to_string(),
+                    source: "setmodel".to_string(),
+                    error_code: Some(err.error_code().to_string()),
+                    telegram_user_id: Some(user.telegram_user_id),
+                    telegram_chat_id: Some(msg.chat.id.0),
+                    command: Some("/setmodel".to_string()),
+                    provider: Some(provider.as_str().to_string()),
+                    model: None,
+                    message: err.to_string(),
+                })
+                .await;
             (
                 provider
                     .suggested_models()
@@ -2538,12 +2567,40 @@ pub async fn execute_poll_action(
                 }
                 if let Err(err) = poll_req.await {
                     tracing::error!(error = %err, "Failed to post Telegram poll");
+                    let _ = state
+                        .db
+                        .record_error_log(&NewErrorLog {
+                            level: "error".to_string(),
+                            source: "telegram".to_string(),
+                            error_code: Some("send_poll_failed".to_string()),
+                            telegram_user_id: Some(user.telegram_user_id),
+                            telegram_chat_id: Some(chat_id.0),
+                            command: Some("/poll".to_string()),
+                            provider: None,
+                            model: None,
+                            message: err.to_string(),
+                        })
+                        .await;
                     send_html_reply(bot, chat_id, reply_to, "❌ Failed to send Telegram poll.", None)
                         .await?;
                 }
             }
             Err(err) => {
                 tracing::warn!(error = %err, "Failed to parse poll JSON from LLM");
+                let _ = state
+                    .db
+                    .record_error_log(&NewErrorLog {
+                        level: "warn".to_string(),
+                        source: "poll".to_string(),
+                        error_code: Some("poll_json_invalid".to_string()),
+                        telegram_user_id: Some(user.telegram_user_id),
+                        telegram_chat_id: Some(chat_id.0),
+                        command: Some("/poll".to_string()),
+                        provider: Some(user.active_provider.clone()),
+                        model: Some(user.active_model.clone()),
+                        message: err.to_string(),
+                    })
+                    .await;
                 let html = format!(
                     "❌ Couldn't construct a valid poll from the model output:\n<blockquote>{}</blockquote>",
                     escape_html(&err.to_string())
@@ -2684,11 +2741,26 @@ pub async fn execute_llm_for_user(
                     error_code: Some(code.to_string()),
                 })
                 .await;
+            let _ = state
+                .db
+                .record_error_log(&NewErrorLog {
+                    level: "error".to_string(),
+                    source: "llm".to_string(),
+                    error_code: Some(code.to_string()),
+                    telegram_user_id: Some(user.telegram_user_id),
+                    telegram_chat_id: Some(chat_id.0),
+                    command: Some(command.to_string()),
+                    provider: Some(provider.as_str().to_string()),
+                    model: Some(model.clone()),
+                    message: err.to_string(),
+                })
+                .await;
             tracing::warn!(
                 user_id = user.telegram_user_id,
                 provider = provider.as_str(),
                 model = %model,
                 error_code = code,
+                error = %err,
                 "LLM call failed"
             );
             let html = format!("❌ <b>Provider error</b>\n<blockquote>{}</blockquote>", escape_html(&err.to_string()));

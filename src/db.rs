@@ -110,6 +110,37 @@ pub struct AdminChatRow {
     pub buffered_count: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct NewErrorLog {
+    pub level: String,
+    pub source: String,
+    pub error_code: Option<String>,
+    pub telegram_user_id: Option<i64>,
+    pub telegram_chat_id: Option<i64>,
+    pub command: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ErrorLogRow {
+    pub id: i64,
+    pub created_at: String,
+    pub level: String,
+    pub source: String,
+    pub error_code: Option<String>,
+    pub telegram_user_id: Option<i64>,
+    pub user_display: Option<String>,
+    pub user_username: Option<String>,
+    pub telegram_chat_id: Option<i64>,
+    pub chat_title: Option<String>,
+    pub command: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, FromRow)]
 pub struct BufferedMessage {
     pub id: i64,
@@ -1082,6 +1113,104 @@ impl Db {
         Ok(ids)
     }
 
+    pub async fn record_error_log(&self, entry: &NewErrorLog) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let bounded_msg: String = entry.message.chars().take(1500).collect();
+
+        sqlx::query(
+            r#"
+            INSERT INTO error_logs (
+                level, source, error_code, telegram_user_id, telegram_chat_id,
+                command, provider, model, message, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "#,
+        )
+        .bind(&entry.level)
+        .bind(&entry.source)
+        .bind(&entry.error_code)
+        .bind(entry.telegram_user_id)
+        .bind(entry.telegram_chat_id)
+        .bind(&entry.command)
+        .bind(&entry.provider)
+        .bind(&entry.model)
+        .bind(&bounded_msg)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
+        // Keep table bounded to the 500 most recent error logs
+        sqlx::query(
+            r#"
+            DELETE FROM error_logs
+            WHERE id NOT IN (
+                SELECT id FROM error_logs ORDER BY id DESC LIMIT 500
+            )
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    pub async fn list_error_logs(&self, limit: i64, offset: i64) -> Result<Vec<ErrorLogRow>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                e.id,
+                e.created_at,
+                e.level,
+                e.source,
+                e.error_code,
+                e.telegram_user_id,
+                u.display_name AS user_display,
+                u.username AS user_username,
+                e.telegram_chat_id,
+                c.title AS chat_title,
+                e.command,
+                e.provider,
+                e.model,
+                e.message
+            FROM error_logs e
+            LEFT JOIN users u ON u.telegram_user_id = e.telegram_user_id
+            LEFT JOIN chats c ON c.telegram_chat_id = e.telegram_chat_id
+            ORDER BY e.id DESC
+            LIMIT ?1 OFFSET ?2
+            "#,
+        )
+        .bind(limit.clamp(1, 200))
+        .bind(offset.max(0))
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| ErrorLogRow {
+                id: r.get("id"),
+                created_at: r.get("created_at"),
+                level: r.get("level"),
+                source: r.get("source"),
+                error_code: r.get("error_code"),
+                telegram_user_id: r.get("telegram_user_id"),
+                user_display: r.get("user_display"),
+                user_username: r.get("user_username"),
+                telegram_chat_id: r.get("telegram_chat_id"),
+                chat_title: r.get("chat_title"),
+                command: r.get("command"),
+                provider: r.get("provider"),
+                model: r.get("model"),
+                message: r.get("message"),
+            })
+            .collect())
+    }
+
+    pub async fn clear_error_logs(&self) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM error_logs")
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
     pub async fn record_usage(&self, rec: &NewUsageRecord) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
@@ -1787,5 +1916,26 @@ mod tests {
         db.set_chat_watch(-301, true, Some(55), None).await.unwrap();
         assert_eq!(db.stop_all_chat_sessions().await.unwrap(), 1);
         assert_eq!(db.disable_all_watch_modes().await.unwrap(), 1);
+
+        db.record_error_log(&NewErrorLog {
+            level: "error".into(),
+            source: "llm".into(),
+            error_code: Some("network_error".into()),
+            telegram_user_id: Some(55),
+            telegram_chat_id: Some(-301),
+            command: Some("/ask".into()),
+            provider: Some("gemini".into()),
+            model: Some("gemini-2.5-flash".into()),
+            message: "connection reset by peer".into(),
+        })
+        .await
+        .unwrap();
+
+        let errs = db.list_error_logs(10, 0).await.unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].error_code.as_deref(), Some("network_error"));
+        assert_eq!(errs[0].user_display.as_deref(), Some("Marcus"));
+        assert_eq!(db.clear_error_logs().await.unwrap(), 1);
+        assert!(db.list_error_logs(10, 0).await.unwrap().is_empty());
     }
 }

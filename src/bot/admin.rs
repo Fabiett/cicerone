@@ -90,6 +90,28 @@ pub async fn handle_admin_command(
             )
             .await?;
         }
+        "errors" | "logs" => {
+            let html = build_admin_errors_html(state).await;
+            send_html_reply(
+                bot,
+                msg.chat.id,
+                Some(msg.id),
+                &html,
+                Some(admin_errors_keyboard()),
+            )
+            .await?;
+        }
+        "clearerrors" => {
+            let n = state.db.clear_error_logs().await.unwrap_or(0);
+            send_html_reply(
+                bot,
+                msg.chat.id,
+                Some(msg.id),
+                &format!("🧹 Cleared <b>{n}</b> error log entry(s)."),
+                None,
+            )
+            .await?;
+        }
         "prune" => {
             match state
                 .db
@@ -258,6 +280,7 @@ pub async fn handle_admin_command(
                         • <code>/admin</code> — Interactive control panel\n\
                         • <code>/admin users</code> — Users, API keys &amp; token totals\n\
                         • <code>/admin chats</code> — Tracked groups &amp; modes\n\
+                        • <code>/admin errors</code> — Recent error logs (<code>/admin clearerrors</code> to clear)\n\
                         • <code>/admin prune</code> — Prune expired buffered messages\n\
                         • <code>/admin wipe &lt;chat_id&gt;</code> — Wipe buffer for one chat\n\
                         • <code>/admin stopall</code> — Stop all active <code>/chat</code> sessions\n\
@@ -315,6 +338,28 @@ pub async fn handle_admin_callback(
                 .edit_message_text(chat_id, msg_id, html)
                 .parse_mode(ParseMode::Html)
                 .reply_markup(admin_back_keyboard())
+                .await;
+        }
+        "adm:errors" => {
+            let _ = bot.answer_callback_query(q.id).text("Loaded errors").await;
+            let html = build_admin_errors_html(state).await;
+            let _ = bot
+                .edit_message_text(chat_id, msg_id, html)
+                .parse_mode(ParseMode::Html)
+                .reply_markup(admin_errors_keyboard())
+                .await;
+        }
+        "adm:clearerrors" => {
+            let n = state.db.clear_error_logs().await.unwrap_or(0);
+            let _ = bot
+                .answer_callback_query(q.id)
+                .text(format!("Cleared {n} error log(s)"))
+                .await;
+            let html = build_admin_errors_html(state).await;
+            let _ = bot
+                .edit_message_text(chat_id, msg_id, html)
+                .parse_mode(ParseMode::Html)
+                .reply_markup(admin_errors_keyboard())
                 .await;
         }
         "adm:prune" => {
@@ -534,6 +579,40 @@ async fn build_admin_chats_html(state: &Arc<AppState>) -> String {
     out
 }
 
+async fn build_admin_errors_html(state: &Arc<AppState>) -> String {
+    let rows = state.db.list_error_logs(10, 0).await.unwrap_or_default();
+    if rows.is_empty() {
+        return "🚨 <b>Admin Error Log</b>\n\n✅ No errors recorded.".to_string();
+    }
+    let mut out = format!("🚨 <b>Admin Error Log</b> <i>(latest {})</i>\n\n", rows.len());
+    for e in rows {
+        let ts = e.created_at.replace('T', " ");
+        let ts_short = ts.get(..19).unwrap_or(&ts);
+        let code = e.error_code.as_deref().unwrap_or("error");
+        let cmd = e.command.as_deref().unwrap_or("-");
+        let model_info = match (&e.provider, &e.model) {
+            (Some(p), Some(m)) => format!(" · <code>{}/{}</code>", escape_html(p), escape_html(m)),
+            (Some(p), None) => format!(" · <code>{}</code>", escape_html(p)),
+            _ => String::new(),
+        };
+        let msg_short: String = e.message.chars().take(220).collect();
+        out.push_str(&format!(
+            "• <code>{ts_short}</code> [<b>{}</b>] <code>{}</code>{model_info}\n  <blockquote>{}</blockquote>\n",
+            escape_html(code),
+            escape_html(cmd),
+            escape_html(&msg_short)
+        ));
+    }
+    if let Some(url) = &state.config.dashboard_public_url {
+        let err_url = format!("{}/admin/errors", url.trim_end_matches('/'));
+        out.push_str(&format!(
+            "\n📋 <a href=\"{}\">Open Full Admin Error Log Page</a>",
+            escape_html_attr(&err_url)
+        ));
+    }
+    out
+}
+
 fn admin_panel_keyboard() -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(vec![
         vec![
@@ -542,14 +621,22 @@ fn admin_panel_keyboard() -> InlineKeyboardMarkup {
             InlineKeyboardButton::callback("💬 Chats", "adm:chats"),
         ],
         vec![
+            InlineKeyboardButton::callback("🚨 Error Logs", "adm:errors"),
             InlineKeyboardButton::callback("🧹 Prune Expired", "adm:prune"),
-            InlineKeyboardButton::callback("🛑 Stop All /chat", "adm:stopall"),
         ],
-        vec![InlineKeyboardButton::callback(
-            "👁 Disable All /watch",
-            "adm:unwatchall",
-        )],
+        vec![
+            InlineKeyboardButton::callback("🛑 Stop All /chat", "adm:stopall"),
+            InlineKeyboardButton::callback("👁 Disable All /watch", "adm:unwatchall"),
+        ],
     ])
+}
+
+fn admin_errors_keyboard() -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![
+        InlineKeyboardButton::callback("⬅ Back", "adm:panel"),
+        InlineKeyboardButton::callback("🔄 Refresh", "adm:errors"),
+        InlineKeyboardButton::callback("🧹 Clear Logs", "adm:clearerrors"),
+    ]])
 }
 
 fn admin_back_keyboard() -> InlineKeyboardMarkup {

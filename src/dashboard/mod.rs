@@ -1,7 +1,10 @@
 pub mod api;
 
 use crate::db::Db;
-use axum::{routing::get, Router};
+use axum::{
+    routing::{get, post},
+    Router,
+};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -16,12 +19,15 @@ pub struct DashboardState {
 pub fn build_router(state: Arc<DashboardState>) -> Router {
     Router::new()
         .route("/", get(api::index_html))
+        .route("/admin/errors", get(api::index_html))
         .route("/healthz", get(api::healthz))
         .route("/api/stats/overview", get(api::stats_overview))
         .route("/api/stats/timeseries", get(api::stats_timeseries))
         .route("/api/stats/breakdown", get(api::stats_breakdown))
         .route("/api/stats/recent", get(api::stats_recent))
         .route("/api/stats/user/{user_id}", get(api::stats_user_detail))
+        .route("/api/admin/errors", get(api::admin_errors))
+        .route("/api/admin/errors/clear", post(api::admin_clear_errors))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -128,6 +134,7 @@ mod tests {
 
         // /api/stats/user/7
         let res = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/stats/user/7")
@@ -140,5 +147,17 @@ mod tests {
         let body = res.into_body().collect().await.unwrap().to_bytes();
         let detail: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(detail["all_time"]["total_tokens"], 550);
+
+        // /api/admin/errors
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/errors?limit=20")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
     }
 }

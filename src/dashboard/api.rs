@@ -156,3 +156,35 @@ pub async fn stats_user_detail(
         }
     }
 }
+
+pub async fn admin_errors(
+    State(state): State<Arc<DashboardState>>,
+    Query(q): Query<RecentQuery>,
+) -> impl IntoResponse {
+    match state.db.list_error_logs(q.limit, q.offset).await {
+        Ok(rows) => (StatusCode::OK, Json(serde_json::to_value(rows).unwrap())),
+        Err(err) => {
+            tracing::error!(error = %err, "admin_errors failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "database_error" })),
+            )
+        }
+    }
+}
+
+pub async fn admin_clear_errors(State(state): State<Arc<DashboardState>>) -> impl IntoResponse {
+    match state.db.clear_error_logs().await {
+        Ok(deleted) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "deleted": deleted })),
+        ),
+        Err(err) => {
+            tracing::error!(error = %err, "admin_clear_errors failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "database_error" })),
+            )
+        }
+    }
+}

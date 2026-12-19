@@ -1886,6 +1886,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-core",
+ "h2 0.4.21",
  "http 1.6.0",
  "http-body 1.1.0",
  "http-body-util",

@@ -4,7 +4,8 @@ pub mod openai;
 pub mod pricing;
 
 use crate::crypto::SecretApiKey;
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder, Response};
+use std::error::Error as StdError;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -181,8 +182,13 @@ impl Default for LlmClient {
 impl LlmClient {
     pub fn new() -> Self {
         let http = Client::builder()
-            .timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(120))
             .connect_timeout(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(2)
+            .tcp_keepalive(Duration::from_secs(30))
+            .http2_keep_alive_interval(Duration::from_secs(20))
+            .http2_keep_alive_while_idle(true)
             .user_agent("cicerone-telegram-bot/0.1")
             .build()
             .expect("Failed to build reqwest client");
@@ -336,6 +342,48 @@ impl LlmClient {
                     .trim_end_matches('/');
                 anthropic::validate_key(&self.http, base, raw_api_key).await
             }
+        }
+    }
+}
+
+pub(crate) fn format_reqwest_error(err: &reqwest::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut current: Option<&(dyn StdError + 'static)> = err.source();
+    while let Some(src) = current {
+        let s = src.to_string();
+        if !parts.last().map(|p| p == &s).unwrap_or(false) {
+            parts.push(s);
+        }
+        current = src.source();
+    }
+    if err.is_timeout() && !parts.iter().any(|p| p.to_lowercase().contains("timed out")) {
+        parts.push("request timed out".to_string());
+    }
+    parts.join(" -> ")
+}
+
+/// Sends an HTTP request with one automatic retry on transient connection / stale-socket errors.
+pub(crate) async fn send_with_retry<F>(build_req: F) -> Result<Response, LlmError>
+where
+    F: Fn() -> RequestBuilder,
+{
+    match build_req().send().await {
+        Ok(resp) => Ok(resp),
+        Err(first_err) => {
+            let should_retry = !first_err.is_timeout()
+                && (first_err.is_connect() || first_err.is_request() || first_err.is_body());
+            if !should_retry {
+                return Err(LlmError::Network(format_reqwest_error(&first_err)));
+            }
+            tracing::warn!(
+                error = %format_reqwest_error(&first_err),
+                "Transient LLM connection error; retrying once on a fresh connection"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            build_req()
+                .send()
+                .await
+                .map_err(|e| LlmError::Network(format_reqwest_error(&e)))
         }
     }
 }

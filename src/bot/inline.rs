@@ -1,6 +1,6 @@
 use crate::bot::handlers::{format_int, format_user_display};
 use crate::bot::AppState;
-use crate::db::{DecryptedApiKey, NewUsageRecord, UserRecord};
+use crate::db::{DecryptedApiKey, NewErrorLog, NewUsageRecord, UserRecord};
 use crate::format::{escape_html, markdown_to_telegram_html};
 use crate::llm::{pricing, ChatTurn, LlmRequest, Provider, Role};
 use crate::personas::{build_system_prompt, parse_inline_overrides, Persona, Tone};
@@ -545,6 +545,20 @@ pub async fn fulfill_inline_generation(
                     latency_ms,
                     status: "error".to_string(),
                     error_code: Some(code.to_string()),
+                })
+                .await;
+            let _ = state
+                .db
+                .record_error_log(&NewErrorLog {
+                    level: "error".to_string(),
+                    source: "inline".to_string(),
+                    error_code: Some(code.to_string()),
+                    telegram_user_id: Some(user.telegram_user_id),
+                    telegram_chat_id: Some(0),
+                    command: Some(command_name.to_string()),
+                    provider: Some(provider.as_str().to_string()),
+                    model: Some(model.clone()),
+                    message: err.to_string(),
                 })
                 .await;
             let err_html = format!(

@@ -1,4 +1,7 @@
-use super::{map_http_error, LlmError, LlmRequest, LlmResponse, ModelInfo, Role};
+use super::{
+    format_reqwest_error, map_http_error, send_with_retry, LlmError, LlmRequest, LlmResponse,
+    ModelInfo, Role,
+};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
@@ -76,20 +79,19 @@ pub async fn complete(
         messages,
     };
 
-    let resp = http
-        .post(&url)
-        .header("x-api-key", api_key)
-        .header("anthropic-version", ANTHROPIC_VERSION)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| LlmError::Network(e.to_string()))?;
+    let resp = send_with_retry(|| {
+        http.post(&url)
+            .header("x-api-key", api_key)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .json(&payload)
+    })
+    .await?;
 
     let status = resp.status().as_u16();
     let body = resp
         .text()
         .await
-        .map_err(|e| LlmError::Network(e.to_string()))?;
+        .map_err(|e| LlmError::Network(format_reqwest_error(&e)))?;
 
     if status >= 400 {
         return Err(map_http_error("anthropic", model, status, &body));
@@ -154,19 +156,18 @@ pub async fn list_models(
     api_key: &str,
 ) -> Result<Vec<ModelInfo>, LlmError> {
     let url = format!("{base_url}/v1/models?limit=50");
-    let resp = http
-        .get(&url)
-        .header("x-api-key", api_key)
-        .header("anthropic-version", ANTHROPIC_VERSION)
-        .send()
-        .await
-        .map_err(|e| LlmError::Network(e.to_string()))?;
+    let resp = send_with_retry(|| {
+        http.get(&url)
+            .header("x-api-key", api_key)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+    })
+    .await?;
 
     let status = resp.status().as_u16();
     let body = resp
         .text()
         .await
-        .map_err(|e| LlmError::Network(e.to_string()))?;
+        .map_err(|e| LlmError::Network(format_reqwest_error(&e)))?;
 
     if status >= 400 {
         return Err(map_http_error("anthropic", "models", status, &body));
@@ -191,13 +192,12 @@ pub async fn list_models(
 
 pub async fn validate_key(http: &Client, base_url: &str, api_key: &str) -> Result<(), LlmError> {
     let url = format!("{base_url}/v1/models?limit=1");
-    let resp = http
-        .get(&url)
-        .header("x-api-key", api_key)
-        .header("anthropic-version", ANTHROPIC_VERSION)
-        .send()
-        .await
-        .map_err(|e| LlmError::Network(e.to_string()))?;
+    let resp = send_with_retry(|| {
+        http.get(&url)
+            .header("x-api-key", api_key)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+    })
+    .await?;
 
     let status = resp.status().as_u16();
     if status >= 400 {
