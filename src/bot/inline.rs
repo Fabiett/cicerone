@@ -16,7 +16,7 @@ use teloxide::types::{
     InlineQueryResult, InlineQueryResultArticle, InlineQueryResultsButton,
     InlineQueryResultsButtonKind, InputMessageContent, InputMessageContentText, ParseMode,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 #[derive(Debug, Clone)]
 pub struct PendingInlineQuery {
@@ -26,15 +26,114 @@ pub struct PendingInlineQuery {
     pub created_at: Instant,
 }
 
-#[derive(Clone, Default)]
+#[derive(Debug, Clone)]
+pub struct InlineReplyContext {
+    pub chat_id: i64,
+    pub replied_author: Option<String>,
+    pub replied_text: Option<String>,
+    pub recorded_at: Instant,
+}
+
+#[derive(Clone)]
 pub struct InlineCache {
     pending: Arc<Mutex<HashMap<String, PendingInlineQuery>>>,
     claimed: Arc<Mutex<HashMap<String, Instant>>>,
+    latest_query: Arc<Mutex<HashMap<i64, String>>>,
+    reply_ctx: Arc<Mutex<HashMap<i64, InlineReplyContext>>>,
+    reply_notify: Arc<Notify>,
+}
+
+impl Default for InlineCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl InlineCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            claimed: Arc::new(Mutex::new(HashMap::new())),
+            latest_query: Arc::new(Mutex::new(HashMap::new())),
+            reply_ctx: Arc::new(Mutex::new(HashMap::new())),
+            reply_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Registers the latest inline query ID for a user (used for server-side debounce).
+    pub async fn register_query(&self, user_id: i64, query_id: &str) {
+        let mut map = self.latest_query.lock().await;
+        if map.len() > 1000 {
+            map.clear();
+        }
+        map.insert(user_id, query_id.to_string());
+    }
+
+    /// Returns true if `query_id` is still the newest inline query for `user_id`.
+    pub async fn is_latest_query(&self, user_id: i64, query_id: &str) -> bool {
+        let map = self.latest_query.lock().await;
+        map.get(&user_id).map(|s| s == query_id).unwrap_or(false)
+    }
+
+    /// Records the `reply_to_message` captured from a group `via_bot` Message update
+    /// so `ChosenInlineResult` can immediately see which message the user replied to.
+    pub async fn record_reply_context(
+        &self,
+        user_id: i64,
+        chat_id: i64,
+        replied_author: Option<String>,
+        replied_text: Option<String>,
+    ) {
+        let mut map = self.reply_ctx.lock().await;
+        let now = Instant::now();
+        if map.len() > 256 {
+            map.retain(|_, v| now.duration_since(v.recorded_at) < Duration::from_secs(30));
+        }
+        map.insert(
+            user_id,
+            InlineReplyContext {
+                chat_id,
+                replied_author,
+                replied_text,
+                recorded_at: now,
+            },
+        );
+        drop(map);
+        self.reply_notify.notify_waiters();
+    }
+
+    /// Waits briefly (up to `max_wait`) for a matching `via_bot` group Message carrying
+    /// `reply_to_message` from `user_id`, waking up immediately as soon as it arrives.
+    pub async fn take_reply_context(
+        &self,
+        user_id: i64,
+        max_wait: Duration,
+    ) -> Option<InlineReplyContext> {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            let notified = self.reply_notify.notified();
+            {
+                let mut map = self.reply_ctx.lock().await;
+                if let Some(ctx) = map.get(&user_id) {
+                    if ctx.recorded_at.elapsed() < Duration::from_secs(10) {
+                        return map.remove(&user_id);
+                    }
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                let mut map = self.reply_ctx.lock().await;
+                if let Some(ctx) = map.get(&user_id) {
+                    if ctx.recorded_at.elapsed() < Duration::from_secs(10) {
+                        return map.remove(&user_id);
+                    }
+                }
+                return None;
+            }
+        }
     }
 
     /// Stores a short-lived pending inline query and returns an 8-char hex token.
@@ -215,24 +314,19 @@ pub async fn handle_inline_query(
 
     let raw_query = q.query.trim();
     if raw_query.chars().count() < 2 {
-        let tip = InlineQueryResultArticle::new(
-            "tip:empty",
-            "🏛 Type a question for Cicerone…",
-            InputMessageContent::Text(
-                InputMessageContentText::new(format!(
-                    "🏛 Type <code>@{} &lt;your question&gt;</code> in any chat to choose a rhetorical voice (Cicero, Plato, Aurelius, Aristotle, Machiavelli, Neutral, or Debate).",
-                    escape_html(&state.bot_username)
-                ))
-                .parse_mode(ParseMode::Html),
-            ),
-        )
-        .description("Example: Should we rewrite our backend in Rust? (optional: --tone theatrical)");
-
+        // Return empty list on blank/1-char input so Telegram Web doesn't pop up over the input box
         let _ = bot
-            .answer_inline_query(q.id, vec![InlineQueryResult::Article(tip)])
+            .answer_inline_query(q.id, Vec::<InlineQueryResult>::new())
             .cache_time(0)
             .is_personal(true)
             .await;
+        return Ok(());
+    }
+
+    // Server-side debounce (1.2s): cancel stale mid-typing queries to stop Telegram Web popup flicker
+    state.inline_cache.register_query(user_id, &q.id).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    if !state.inline_cache.is_latest_query(user_id, &q.id).await {
         return Ok(());
     }
 
@@ -454,11 +548,38 @@ pub async fn fulfill_inline_generation(
         InlineModeKind::Debate => ("/inline:debate", DIRECTIVE_INLINE_DEBATE),
     };
 
+    // Wait briefly (up to 400ms; wakes immediately when `via_bot` arrives) to capture `reply_to_message`
+    // in groups where Cicerone is a member.
+    let reply_ctx = state
+        .inline_cache
+        .take_reply_context(user.telegram_user_id, Duration::from_millis(400))
+        .await;
+
+    let (effective_chat_id, llm_user_content) = match reply_ctx {
+        Some(InlineReplyContext {
+            chat_id,
+            replied_author,
+            replied_text: Some(replied),
+            ..
+        }) if !replied.trim().is_empty() => {
+            let author = replied_author.unwrap_or_else(|| "a participant".to_string());
+            let clipped: String = replied.trim().chars().take(1200).collect();
+            (
+                chat_id,
+                format!(
+                    "MESSAGE BEING REPLIED TO (from {author}):\n\"{clipped}\"\n\nUSER PROMPT:\n{query_text}"
+                ),
+            )
+        }
+        Some(InlineReplyContext { chat_id, .. }) => (chat_id, query_text.to_string()),
+        None => (0, query_text.to_string()),
+    };
+
     let req = LlmRequest {
         system_prompt: build_system_prompt(&persona, tone, directive),
         messages: vec![ChatTurn {
             role: Role::User,
-            content: query_text.to_string(),
+            content: llm_user_content,
         }],
         temperature: 0.7,
         max_output_tokens: 900,
@@ -547,7 +668,7 @@ pub async fn fulfill_inline_generation(
                 .db
                 .record_usage(&NewUsageRecord {
                     telegram_user_id: user.telegram_user_id,
-                    telegram_chat_id: 0,
+                    telegram_chat_id: effective_chat_id,
                     command: command_name.to_string(),
                     provider: provider.as_str().to_string(),
                     model: model.clone(),
@@ -588,7 +709,7 @@ pub async fn fulfill_inline_generation(
                 .db
                 .record_usage(&NewUsageRecord {
                     telegram_user_id: user.telegram_user_id,
-                    telegram_chat_id: 0,
+                    telegram_chat_id: effective_chat_id,
                     command: command_name.to_string(),
                     provider: provider.as_str().to_string(),
                     model: model.clone(),
@@ -609,7 +730,7 @@ pub async fn fulfill_inline_generation(
                     source: "inline".to_string(),
                     error_code: Some(code.to_string()),
                     telegram_user_id: Some(user.telegram_user_id),
-                    telegram_chat_id: Some(0),
+                    telegram_chat_id: Some(effective_chat_id),
                     command: Some(command_name.to_string()),
                     provider: Some(provider.as_str().to_string()),
                     model: Some(model.clone()),
@@ -757,5 +878,24 @@ mod tests {
 
         assert!(cache.claim_inline_message("imid_123").await);
         assert!(!cache.claim_inline_message("imid_123").await);
+
+        // Debounce tracks only the latest query ID per user
+        cache.register_query(42, "q1").await;
+        assert!(cache.is_latest_query(42, "q1").await);
+        cache.register_query(42, "q2").await;
+        assert!(!cache.is_latest_query(42, "q1").await);
+        assert!(cache.is_latest_query(42, "q2").await);
+
+        // Reply context capture wakes waiter immediately
+        cache
+            .record_reply_context(42, -100, Some("Alice".into()), Some("Original claim".into()))
+            .await;
+        let ctx = cache
+            .take_reply_context(42, Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert_eq!(ctx.chat_id, -100);
+        assert_eq!(ctx.replied_author.as_deref(), Some("Alice"));
+        assert_eq!(ctx.replied_text.as_deref(), Some("Original claim"));
     }
 }

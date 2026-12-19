@@ -34,6 +34,34 @@ pub async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Res
         return Ok(());
     }
 
+    // Intercept inline messages posted via Cicerone in groups where the bot is present:
+    // capture `reply_to_message` for `ChosenInlineResult` and avoid buffering our own placeholder.
+    if msg
+        .via_bot
+        .as_ref()
+        .map(|b| b.id == state.bot_id)
+        .unwrap_or(false)
+    {
+        let user_id = from.id.0 as i64;
+        let (replied_author, replied_text) = match msg.reply_to_message() {
+            Some(replied) => {
+                let author = replied.from.as_ref().map(format_user_display);
+                let content = replied
+                    .text()
+                    .or_else(|| replied.caption())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                (author, content)
+            }
+            None => (None, None),
+        };
+        state
+            .inline_cache
+            .record_reply_context(user_id, msg.chat.id.0, replied_author, replied_text)
+            .await;
+        return Ok(());
+    }
+
     let text = match msg.text().or_else(|| msg.caption()) {
         Some(t) if !t.trim().is_empty() => t.trim().to_string(),
         _ => return Ok(()),
