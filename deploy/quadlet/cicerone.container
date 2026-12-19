@@ -1,0 +1,44 @@
+# Hardened standalone Cicerone Podman Quadlet:
+# - Dedicated isolated network (NO access to edge.network, CrowdSec, or podman.socket)
+# - Zero Linux capabilities, no-new-privileges, read-only rootfs, non-root UID 1000
+# - Outbound HTTPS Long Polling to Telegram (zero public inbound ports required)
+# - Token dashboard bound strictly to the host Tailscale IP (fronted by Traefik)
+#
+# Install on VPS:
+#   sudo install -m 0644 cicerone-isolated.network /etc/containers/systemd/
+#   sudo install -m 0644 cicerone.container /etc/containers/systemd/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now cicerone.service
+
+[Unit]
+Description=Cicerone Telegram Bot & Token Consumption Dashboard
+After=tailscaled.service network-online.target
+Wants=tailscaled.service network-online.target
+
+[Container]
+Image=ghcr.io/fabiett/cicerone:latest
+ContainerName=cicerone
+User=1000:1000
+DropCapability=all
+NoNewPrivileges=true
+ReadOnly=true
+PidsLimit=64
+PodmanArgs=--memory=256m --cpus=0.5
+EnvironmentFile=/opt/stacks/cicerone/.env
+Environment=TZ=UTC
+Environment=DATABASE_URL=sqlite:///data/cicerone.db?mode=rwc
+Environment=DASHBOARD_BIND=0.0.0.0:8080
+Environment=LOG_FORMAT=json
+# Replace <TAILSCALE_IPV4> with your VPS Tailscale IP (e.g. 100.x.y.z)
+PublishPort=<TAILSCALE_IPV4>:8090:8080
+Volume=/opt/stacks/cicerone/data:/data:rw
+Tmpfs=/tmp:size=64m,nosuid
+Network=cicerone-isolated.network
+Label=com.vps.service=cicerone
+Label=com.vps.isolation=strict
+
+[Service]
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

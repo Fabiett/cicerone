@@ -1,0 +1,19 @@
+# Drop into /opt/stacks/traefik/dynamic/cicerone.yml on your VPS
+# Exposes the Cicerone Token Consumption Dashboard over Tailscale-only HTTPS
+# using your existing *.ops.<root_domain> Let's Encrypt DNS-01 wildcard cert.
+
+http:
+  routers:
+    ops-cicerone:
+      rule: "Host(`cicerone.ops.<ROOT_DOMAIN>`)"
+      entryPoints: ["websecure"]
+      middlewares: ["tailscale-only", "security-headers"]
+      service: ops-cicerone-svc
+      tls:
+        certResolver: letsencrypt-dns
+
+  services:
+    ops-cicerone-svc:
+      loadBalancer:
+        servers:
+          - url: "http://<TAILSCALE_IPV4>:8090"

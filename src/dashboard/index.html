@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cicerone — Token Consumption Dashboard</title>
+  <style>
+    :root {
+      --bg: #0c0f14;
+      --surface: #141923;
+      --surface-2: #1b2230;
+      --border: #263043;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #d4a359;
+      --in-color: #5b8def;
+      --out-color: #e09f3e;
+      --ok: #3fb950;
+      --err: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    .wrap {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 20px 16px 48px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 1.35rem;
+      letter-spacing: 0.02em;
+      color: var(--accent);
+    }
+    .brand p {
+      margin: 2px 0 0;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    .controls {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    button {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 7px 12px;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    button.active {
+      background: var(--accent);
+      color: #101318;
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+    }
+    .kpi-label {
+      font-size: 0.78rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .kpi-value {
+      margin-top: 6px;
+      font-size: 1.5rem;
+      font-weight: 700;
+    }
+    .kpi-sub {
+      margin-top: 4px;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      gap: 16px;
+      margin-bottom: 18px;
+    }
+    .card h2 {
+      margin: 0 0 12px;
+      font-size: 1rem;
+      font-weight: 600;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .legend {
+      display: flex;
+      gap: 12px;
+      font-size: 0.78rem;
+      color: var(--muted);
+      font-weight: 400;
+    }
+    .dot {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      margin-right: 4px;
+    }
+    .chart-box {
+      width: 100%;
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.84rem;
+    }
+    th, td {
+      padding: 8px 6px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      color: var(--muted);
+      font-weight: 500;
+      font-size: 0.76rem;
+      text-transform: uppercase;
+    }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    tr:last-child td { border-bottom: none; }
+    .bar-bg {
+      height: 6px;
+      background: var(--surface-2);
+      border-radius: 4px;
+      overflow: hidden;
+      margin-top: 4px;
+    }
+    .bar-fill {
+      height: 100%;
+      background: linear-gradient(90deg, var(--in-color), var(--out-color));
+    }
+    .pill {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 0.73rem;
+      font-weight: 600;
+    }
+    .pill-ok { background: rgba(63,185,80,0.16); color: var(--ok); }
+    .pill-err { background: rgba(248,81,73,0.16); color: var(--err); }
+    .muted { color: var(--muted); font-size: 0.78rem; }
+    .empty { color: var(--muted); text-align: center; padding: 24px 0; font-size: 0.88rem; }
+    .table-scroll { overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <h1>🏛 Cicerone Token Dashboard</h1>
+        <p id="statusLine">Private Tailscale Telemetry · Metadata Only (Zero Message Content)</p>
+      </div>
+      <div class="controls">
+        <button data-range="24h">24h</button>
+        <button data-range="7d" class="active">7d</button>
+        <button data-range="30d">30d</button>
+        <button data-range="all">All</button>
+        <button id="refreshBtn">↻ Refresh</button>
+      </div>
+    </header>
+
+    <section class="kpis">
+      <div class="card">
+        <div class="kpi-label">Total Tokens</div>
+        <div class="kpi-value" id="kpiTotal">—</div>
+        <div class="kpi-sub" id="kpiSplit">In: — · Out: —</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Estimated Cost</div>
+        <div class="kpi-value" id="kpiCost">—</div>
+        <div class="kpi-sub">Reference API rates</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Requests</div>
+        <div class="kpi-value" id="kpiReqs">—</div>
+        <div class="kpi-sub" id="kpiErr">Errors: —</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Active Users / Chats</div>
+        <div class="kpi-value" id="kpiUsers">—</div>
+        <div class="kpi-sub" id="kpiLatency">Avg latency: —</div>
+      </div>
+    </section>
+
+    <section class="card" style="margin-bottom: 18px;">
+      <h2>
+        Token Consumption Over Time
+        <span class="legend">
+          <span><i class="dot" style="background:var(--in-color)"></i>Prompt</span>
+          <span><i class="dot" style="background:var(--out-color)"></i>Completion</span>
+        </span>
+      </h2>
+      <div class="chart-box" id="chartContainer">
+        <div class="empty">Loading chart...</div>
+      </div>
+    </section>
+
+    <section class="grid-2">
+      <div class="card">
+        <h2>By User</h2>
+        <div class="table-scroll" id="byUser"></div>
+      </div>
+      <div class="card">
+        <h2>By Provider &amp; Model</h2>
+        <div class="table-scroll" id="byModel"></div>
+      </div>
+      <div class="card">
+        <h2>By Command</h2>
+        <div class="table-scroll" id="byCommand"></div>
+      </div>
+      <div class="card">
+        <h2>By Chat / Group</h2>
+        <div class="table-scroll" id="byChat"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Recent LLM Invocations</h2>
+      <div class="table-scroll" id="recentTable"></div>
+    </section>
+  </div>
+
+  <script>
+    let currentRange = "7d";
+    const fmtNum = (n) => Number(n || 0).toLocaleString();
+    const fmtUsd = (n) => "$" + Number(n || 0).toFixed(4);
+    const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;" }[c]));
+
+    async function fetchJson(url) {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    }
+
+    function renderChart(points) {
+      const box = document.getElementById("chartContainer");
+      if (!points || points.length === 0) {
+        box.innerHTML = '<div class="empty">No token usage recorded in this window.</div>';
+        return;
+      }
+      const maxVal = Math.max(...points.map((p) => p.total_tokens), 1);
+      const h = 190;
+      const padBottom = 26;
+      const barW = Math.max(18, Math.min(44, Math.floor(860 / points.length) - 8));
+      const gap = 8;
+      const w = Math.max(480, points.length * (barW + gap) + 24);
+      const usableH = h - padBottom - 12;
+
+      let bars = "";
+      points.forEach((p, idx) => {
+        const x = 12 + idx * (barW + gap);
+        const promptH = (p.prompt_tokens / maxVal) * usableH;
+        const compH = (p.completion_tokens / maxVal) * usableH;
+        const yComp = 10 + (usableH - promptH - compH);
+        const yPrompt = 10 + (usableH - promptH);
+        const label = p.bucket.length > 10 ? p.bucket.slice(11, 16) : p.bucket.slice(5);
+        bars += `
+          <g>
+            <title>${esc(p.bucket)} — Total: ${fmtNum(p.total_tokens)} (In: ${fmtNum(p.prompt_tokens)}, Out: ${fmtNum(p.completion_tokens)}) · ${p.requests} reqs · ${fmtUsd(p.estimated_cost_usd)}</title>
+            <rect x="${x}" y="${yComp}" width="${barW}" height="${Math.max(0, compH)}" fill="var(--out-color)" rx="2" />
+            <rect x="${x}" y="${yPrompt}" width="${barW}" height="${Math.max(0, promptH)}" fill="var(--in-color)" rx="2" />
+            <text x="${x + barW / 2}" y="${h - 6}" text-anchor="middle" fill="var(--muted)" font-size="10">${esc(label)}</text>
+          </g>`;
+      });
+
+      box.innerHTML = `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" role="img" aria-label="Token usage chart">${bars}</svg>`;
+    }
+
+    function renderBreakdown(elId, rows) {
+      const el = document.getElementById(elId);
+      if (!rows || rows.length === 0) {
+        el.innerHTML = '<div class="empty">No data yet.</div>';
+        return;
+      }
+      const maxTok = Math.max(...rows.map((r) => r.total_tokens), 1);
+      const body = rows.map((r) => {
+        const pct = Math.round((r.total_tokens / maxTok) * 100);
+        const sub = r.sublabel ? `<div class="muted">${esc(r.sublabel)}</div>` : "";
+        return `
+          <tr>
+            <td>
+              <div>${esc(r.label)}</div>
+              ${sub}
+              <div class="bar-bg"><div class="bar-fill" style="width:${pct}%"></div></div>
+            </td>
+            <td class="num">${fmtNum(r.requests)}</td>
+            <td class="num">${fmtNum(r.total_tokens)}<div class="muted">${fmtNum(r.prompt_tokens)} / ${fmtNum(r.completion_tokens)}</div></td>
+            <td class="num">${fmtUsd(r.estimated_cost_usd)}</td>
+          </tr>`;
+      }).join("");
+      el.innerHTML = `
+        <table>
+          <thead><tr><th>Name</th><th class="num">Reqs</th><th class="num">Tokens (In/Out)</th><th class="num">Est. Cost</th></tr></thead>
+          <tbody>${body}</tbody>
+        </table>`;
+    }
+
+    function renderRecent(rows) {
+      const el = document.getElementById("recentTable");
+      if (!rows || rows.length === 0) {
+        el.innerHTML = '<div class="empty">No invocations recorded yet.</div>';
+        return;
+      }
+      const body = rows.map((r) => {
+        const who = r.user_username ? `${r.user_display} (@${r.user_username})` : r.user_display;
+        const chat = r.chat_title || (r.telegram_chat_id > 0 ? "Private DM" : String(r.telegram_chat_id));
+        const pill = r.status === "ok"
+          ? '<span class="pill pill-ok">ok</span>'
+          : `<span class="pill pill-err">${esc(r.error_code || "err")}</span>`;
+        const ts = (r.created_at || "").replace("T", " ").slice(0, 19);
+        return `
+          <tr>
+            <td class="muted">${esc(ts)}</td>
+            <td>${esc(who)}</td>
+            <td class="muted">${esc(chat)}</td>
+            <td>${esc(r.command)} <span class="muted">(${esc(r.persona)})</span></td>
+            <td>${esc(r.provider)}/${esc(r.model)}</td>
+            <td class="num">${fmtNum(r.total_tokens)} <span class="muted">(${fmtNum(r.prompt_tokens)}/${fmtNum(r.completion_tokens)})</span></td>
+            <td class="num">${fmtUsd(r.estimated_cost_usd)}</td>
+            <td class="num">${fmtNum(r.latency_ms)} ms</td>
+            <td>${pill}</td>
+          </tr>`;
+      }).join("");
+      el.innerHTML = `
+        <table>
+          <thead>
+            <tr>
+              <th>UTC Time</th><th>User</th><th>Chat</th><th>Command</th>
+              <th>Model</th><th class="num">Tokens</th><th class="num">Cost</th>
+              <th class="num">Latency</th><th>Status</th>
+            </tr>
+          </thead>
+          <tbody>${body}</tbody>
+        </table>`;
+    }
+
+    async function loadAll() {
+      try {
+        const [ov, ts, users, models, cmds, chats, recent] = await Promise.all([
+          fetchJson(`/api/stats/overview?range=${currentRange}`),
+          fetchJson(`/api/stats/timeseries?range=${currentRange}`),
+          fetchJson(`/api/stats/breakdown?by=user&range=${currentRange}`),
+          fetchJson(`/api/stats/breakdown?by=model&range=${currentRange}`),
+          fetchJson(`/api/stats/breakdown?by=command&range=${currentRange}`),
+          fetchJson(`/api/stats/breakdown?by=chat&range=${currentRange}`),
+          fetchJson(`/api/stats/recent?limit=50`)
+        ]);
+
+        document.getElementById("kpiTotal").textContent = fmtNum(ov.total_tokens);
+        document.getElementById("kpiSplit").textContent = `In: ${fmtNum(ov.prompt_tokens)} · Out: ${fmtNum(ov.completion_tokens)}`;
+        document.getElementById("kpiCost").textContent = fmtUsd(ov.estimated_cost_usd);
+        document.getElementById("kpiReqs").textContent = fmtNum(ov.total_requests);
+        document.getElementById("kpiErr").textContent = `Errors: ${fmtNum(ov.error_requests)} (${Number(ov.error_rate_pct || 0).toFixed(1)}%)`;
+        document.getElementById("kpiUsers").textContent = `${fmtNum(ov.active_users)} / ${fmtNum(ov.active_chats)}`;
+        document.getElementById("kpiLatency").textContent = `Avg latency: ${Math.round(ov.avg_latency_ms || 0)} ms`;
+
+        renderChart(ts);
+        renderBreakdown("byUser", users);
+        renderBreakdown("byModel", models);
+        renderBreakdown("byCommand", cmds);
+        renderBreakdown("byChat", chats);
+        renderRecent(recent);
+
+        document.getElementById("statusLine").textContent =
+          `Updated ${new Date().toLocaleTimeString()} · Metadata Only (Zero Message Content)`;
+      } catch (err) {
+        document.getElementById("statusLine").textContent = `Error loading telemetry: ${err.message}`;
+      }
+    }
+
+    document.querySelectorAll("button[data-range]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("button[data-range]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        currentRange = btn.dataset.range;
+        loadAll();
+      });
+    });
+    document.getElementById("refreshBtn").addEventListener("click", loadAll);
+
+    loadAll();
+    setInterval(loadAll, 30000);
+  </script>
+</body>
+</html>
