@@ -1,7 +1,11 @@
 pub mod callbacks;
 pub mod commands;
+pub mod context;
 pub mod handlers;
+pub mod inline;
 
+use crate::bot::context::ContextConsentCache;
+use crate::bot::inline::InlineCache;
 use crate::config::Config;
 use crate::db::Db;
 use crate::llm::LlmClient;
@@ -16,6 +20,8 @@ pub struct AppState {
     pub db: Db,
     pub llm: LlmClient,
     pub rate_limiter: RateLimiter,
+    pub inline_cache: InlineCache,
+    pub context_cache: ContextConsentCache,
     pub bot_username: String,
     pub bot_id: UserId,
     pub started_at: Instant,
@@ -28,7 +34,9 @@ pub async fn run_bot(bot: Bot, state: Arc<AppState>) {
 
     let handler = dptree::entry()
         .branch(Update::filter_message().endpoint(handlers::handle_message))
-        .branch(Update::filter_callback_query().endpoint(callbacks::handle_callback));
+        .branch(Update::filter_callback_query().endpoint(callbacks::handle_callback))
+        .branch(Update::filter_inline_query().endpoint(inline::handle_inline_query))
+        .branch(Update::filter_chosen_inline_result().endpoint(inline::handle_chosen_inline_result));
 
     let mut dispatcher = Dispatcher::builder(bot, handler)
         .dependencies(dptree::deps![state])

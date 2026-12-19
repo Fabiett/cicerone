@@ -162,6 +162,7 @@ mod tests {
             max_buffer_messages: 100,
             chat_active: 0,
             chat_started_by: None,
+            context_mode: "auto".into(),
         }
     }
 

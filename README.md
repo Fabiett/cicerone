@@ -28,11 +28,13 @@ flowchart LR
 
 ## Features
 
-- **Direct DM & Group Mediation**:
+- **Direct DM, Inline Mode & Group Mediation**:
+  - **Inline Bot (`@gif`-style)**: Type `@<bot_username> <question>` in **any** Telegram chat (even where Cicerone isn't a member) to pick from instant persona/debate cards (zero tokens burned while typing!) — Cicerone fills the chosen card in place with formatted HTML.
   - **One-shot `/ask`** (or `@mention`) gives a single clean answer without trapping you in an ongoing loop.
   - **Continuous `/chat`** starts a persistent multi-turn conversation (in DM or groups) until explicitly stopped with `/stop` (or `/chat off` / tapping **Stop Chat**).
   - Clean **Telegram HTML formatting** (`<b>`, `<i>`, `<code>`, `<pre>`, `<blockquote>`) converted reliably from LLM Markdown with fence-aware chunking and plain-text fallback.
   - Maintains a bounded, privacy-respecting rolling buffer of group messages with speaker and reply-chain attribution.
+  - **Consent-based context expansion (`/context ask`)**: Optionally starts minimal and asks explicit permission via inline buttons (`Allow N msgs` / `Allow All` / `No Thanks`) whenever earlier group messages look relevant — including cross-group requests in private DM (verified via Telegram `getChatMember`).
   - Full mediation & debate toolkit: `/mediate`, `/verdict`, `/recap`, `/debate`, `/steelman`, `/fallacy`, and native Telegram `/poll` generation.
 - **Rhetorical Personas & Intensity Dial**:
   - Built-in voices via `/style`: `cicero` (default), `plato`, `aurelius`, `aristotle`, `machiavelli`, `neutral`, plus `custom <description>`.
@@ -82,6 +84,7 @@ flowchart LR
 | `/fallacy [reply]` | Group | Yes | Identifies logical fallacies with classical wit |
 | `/poll [topic]` | Group | Yes | Distills competing options into a native Telegram Poll |
 | `/watch <on [mins]\|off\|status>` | Group | Yes | Toggles opt-in zero-token tension detector (OFF by default) |
+| `/context <auto\|ask\|off\|status>` | DM & Group | Yes | Controls whether Cicerone asks permission before pulling group messages |
 | `/usage [@user\|users [range]]` | DM & Group | Self: No / Others: Yes | Token usage for yourself, a specific user, or ranked leaderboard |
 | `/setbudget <daily_tokens\|off>` | DM & Group | Yes | Sets personal 24h token budget cap |
 | `/forget` | DM & Group | No | Wipes buffered message history for the current chat |
@@ -89,12 +92,15 @@ flowchart LR
 
 ---
 
-## BotFather Setup (Required for Groups)
+## BotFather Setup (Groups & Inline Mode)
 
 1. Create a bot via `@BotFather` and copy `TELEGRAM_BOT_TOKEN`.
 2. **Disable Group Privacy Mode** so Cicerone can observe regular group messages for mediation, recaps, fallacies, polls, and `/watch`:
    - In `@BotFather`: `/mybots` → select your bot → **Bot Settings** → **Group Privacy** → **Turn off**.
    - If the bot was already in a group before disabling Privacy Mode, remove and re-add it so Telegram applies the change.
+3. **Enable Inline Mode (`@gif`-style)** so you can invoke `@<bot_username> <question>` from any chat:
+   - In `@BotFather`: `/setinline` → select your bot → set a placeholder (e.g. `Ask Cicerone anything...`).
+   - For automatic instant generation upon tapping a card, also run `/setinlinefeedback` → select your bot → **`100%`**. *(Even without inline feedback enabled, each posted card includes a one-tap `✨ Generate Answer` fallback button.)*
 
 ---
 

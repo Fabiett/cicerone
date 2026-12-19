@@ -59,6 +59,14 @@ pub struct ChatRecord {
     pub max_buffer_messages: i64,
     pub chat_active: i64,
     pub chat_started_by: Option<i64>,
+    pub context_mode: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct UserGroupSummary {
+    pub telegram_chat_id: i64,
+    pub title: String,
+    pub buffered_count: i64,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -526,7 +534,7 @@ impl Db {
             r#"
             SELECT telegram_chat_id, chat_type, title, persona, custom_persona_prompt, tone,
                    watch_enabled, watch_enabled_by, watch_expires_at, last_watch_nudge_at,
-                   max_buffer_messages, chat_active, chat_started_by
+                   max_buffer_messages, chat_active, chat_started_by, context_mode
             FROM chats
             WHERE telegram_chat_id = ?1
             "#,
@@ -535,6 +543,73 @@ impl Db {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row)
+    }
+
+    pub async fn set_chat_context_mode(
+        &self,
+        telegram_chat_id: i64,
+        mode: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE chats SET context_mode = ?2, updated_at = ?3 WHERE telegram_chat_id = ?1")
+            .bind(telegram_chat_id)
+            .bind(mode)
+            .bind(&now)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn count_buffered_messages(
+        &self,
+        telegram_chat_id: i64,
+        max_age_hours: i64,
+    ) -> Result<i64> {
+        let cutoff = (Utc::now() - Duration::hours(max_age_hours)).to_rfc3339();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM group_messages WHERE telegram_chat_id = ?1 AND created_at >= ?2",
+        )
+        .bind(telegram_chat_id)
+        .bind(&cutoff)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
+    }
+
+    /// Lists group chats where this user has buffered activity (titles + counts only, never message text).
+    pub async fn list_user_known_groups(
+        &self,
+        telegram_user_id: i64,
+        max_age_hours: i64,
+    ) -> Result<Vec<UserGroupSummary>> {
+        let cutoff = (Utc::now() - Duration::hours(max_age_hours)).to_rfc3339();
+        let rows = sqlx::query_as::<_, UserGroupSummary>(
+            r#"
+            SELECT
+                c.telegram_chat_id AS telegram_chat_id,
+                COALESCE(c.title, CAST(c.telegram_chat_id AS TEXT)) AS title,
+                COUNT(all_m.id) AS buffered_count
+            FROM chats c
+            INNER JOIN group_messages all_m
+                ON all_m.telegram_chat_id = c.telegram_chat_id
+               AND all_m.created_at >= ?2
+            WHERE c.chat_type IN ('group', 'supergroup')
+              AND EXISTS (
+                  SELECT 1 FROM group_messages um
+                  WHERE um.telegram_chat_id = c.telegram_chat_id
+                    AND um.telegram_user_id = ?1
+              )
+            GROUP BY c.telegram_chat_id
+            HAVING buffered_count > 0
+            ORDER BY MAX(all_m.created_at) DESC
+            LIMIT 10
+            "#,
+        )
+        .bind(telegram_user_id)
+        .bind(&cutoff)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 
     pub async fn set_chat_active(
@@ -1161,8 +1236,18 @@ impl Db {
                 r#"
                 SELECT
                     CAST(t.telegram_chat_id AS TEXT) AS key,
-                    COALESCE(c.title, CASE WHEN c.chat_type = 'private' THEN 'Private DM' ELSE CAST(t.telegram_chat_id AS TEXT) END) AS label,
-                    c.chat_type AS sublabel,
+                    COALESCE(
+                        c.title,
+                        CASE
+                            WHEN t.telegram_chat_id = 0 THEN 'Inline Mode'
+                            WHEN c.chat_type = 'private' THEN 'Private DM'
+                            ELSE CAST(t.telegram_chat_id AS TEXT)
+                        END
+                    ) AS label,
+                    COALESCE(
+                        c.chat_type,
+                        CASE WHEN t.telegram_chat_id = 0 THEN 'inline' ELSE NULL END
+                    ) AS sublabel,
                     COUNT(*) AS requests,
                     COALESCE(SUM(t.prompt_tokens), 0) AS prompt_tokens,
                     COALESCE(SUM(t.completion_tokens), 0) AS completion_tokens,
@@ -1435,5 +1520,35 @@ mod tests {
         let inactive = db.get_chat(-200).await.unwrap().unwrap();
         assert_eq!(inactive.chat_active, 0);
         assert_eq!(inactive.chat_started_by, None);
+
+        assert_eq!(inactive.context_mode, "auto");
+        db.set_chat_context_mode(-200, "ask").await.unwrap();
+        let updated = db.get_chat(-200).await.unwrap().unwrap();
+        assert_eq!(updated.context_mode, "ask");
+    }
+
+    #[tokio::test]
+    async fn lists_user_known_groups_for_dm_context_permission() {
+        let db = test_db().await;
+        db.upsert_user(55, Some("marcus"), "Marcus").await.unwrap();
+        db.upsert_chat(-301, "supergroup", Some("Roman Senate"), 100)
+            .await
+            .unwrap();
+        db.upsert_chat(-302, "supergroup", Some("Secret Club"), 100)
+            .await
+            .unwrap();
+
+        db.push_buffered_message(-301, 1, 55, "Marcus", Some("marcus"), None, "hello", 100, 24)
+            .await
+            .unwrap();
+        db.push_buffered_message(-302, 1, 99, "Other", None, None, "secret", 100, 24)
+            .await
+            .unwrap();
+
+        let groups = db.list_user_known_groups(55, 24).await.unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].telegram_chat_id, -301);
+        assert_eq!(groups[0].title, "Roman Senate");
+        assert_eq!(groups[0].buffered_count, 1);
     }
 }

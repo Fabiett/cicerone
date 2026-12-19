@@ -1,4 +1,4 @@
-use crate::db::BufferedMessage;
+use crate::db::{BufferedMessage, UserGroupSummary};
 use anyhow::{anyhow, Result};
 use chrono::DateTime;
 use regex::Regex;
@@ -45,6 +45,12 @@ pub const DIRECTIVE_ASK_DM: &str =
 
 pub const DIRECTIVE_CHAT_CONTINUOUS: &str =
     "You are in an active, ongoing conversation with the user/group. Respond naturally with awareness of the recent conversational turns while staying concise and well-formatted for Telegram.";
+
+pub const DIRECTIVE_INLINE_ASK: &str =
+    "You were invoked via Telegram Inline Mode in an external chat. Give a sharp, self-contained, punchy answer (under ~1800 characters) that reads great as a standalone shared message.";
+
+pub const DIRECTIVE_INLINE_DEBATE: &str =
+    "You were invoked via Telegram Inline Mode to run a concise dialectical breakdown (under ~1800 characters): Thesis, Antithesis, and Synthesis in clean bullet points.";
 
 pub const DIRECTIVE_MEDIATE: &str = "\
 You are mediating a conflict or heated discussion in a Telegram group. Based on the transcript:
@@ -145,6 +151,89 @@ impl PollSpec {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextPermissionRequest {
+    pub requested_count: i64,
+    pub reason: String,
+    pub target_chat_id: Option<i64>,
+}
+
+/// Builds an addendum instructing the LLM how to request user permission for more group messages.
+pub fn group_context_permission_directive(provided: usize, available: i64) -> String {
+    let min_req = (provided as i64 + 15).min(available).max(10);
+    format!(
+        "\n\nCONTEXT PERMISSION OPTION:\n\
+         You currently see {provided} of {available} recent buffered messages from this group.\n\
+         If answering accurately requires reading more messages from this group (for example, the user references an earlier argument, person, or topic not visible here), give a brief interim reply and append this exact marker on its own final line:\n\
+         [[NEED_CONTEXT: <count> | <brief reason>]]\n\
+         where <count> is an integer between {min_req} and {available}. Only emit this marker if additional group messages are genuinely needed."
+    )
+}
+
+/// Builds an addendum for private DMs listing ONLY group titles (zero message text)
+/// so the LLM can ask explicit permission before accessing any group buffer.
+pub fn dm_cross_group_permission_directive(groups: &[UserGroupSummary]) -> String {
+    if groups.is_empty() {
+        return String::new();
+    }
+    let list = groups
+        .iter()
+        .map(|g| {
+            format!(
+                "- \"{}\" (id: {}, {} buffered msgs)",
+                g.title, g.telegram_chat_id, g.buffered_count
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "\n\nGROUP CONTEXT PERMISSION OPTION:\n\
+         The user participates in these Telegram groups (you have ONLY their titles, NOT their messages):\n\
+         {list}\n\
+         If answering the user's question genuinely requires reading recent messages from one of these groups, briefly explain why and append this exact marker on its own final line:\n\
+         [[NEED_CONTEXT: <count> | <brief reason> | <group_id>]]\n\
+         where <group_id> is one of the exact numeric ids above and <count> is between 15 and 100. Never fabricate group contents, and only emit this marker when a group's messages are clearly relevant."
+    )
+}
+
+/// Extracts and strips an optional `[[NEED_CONTEXT: count | reason | optional_chat_id]]` marker
+/// from an LLM response.
+pub fn extract_context_request(raw: &str) -> (String, Option<ContextPermissionRequest>) {
+    static CTX_RE: OnceLock<Regex> = OnceLock::new();
+    let re = CTX_RE.get_or_init(|| {
+        Regex::new(r"(?i)\[\[\s*NEED_CONTEXT\s*:\s*(\d+)\s*\|\s*([^|\]]+?)(?:\s*\|\s*(-?\d+))?\s*\]\]")
+            .unwrap()
+    });
+
+    let Some(caps) = re.captures(raw) else {
+        return (raw.trim().to_string(), None);
+    };
+
+    let requested_count = caps
+        .get(1)
+        .and_then(|m| m.as_str().parse::<i64>().ok())
+        .unwrap_or(40)
+        .clamp(10, 500);
+    let reason = caps
+        .get(2)
+        .map(|m| m.as_str().trim().chars().take(160).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Additional group context may clarify the question.".to_string());
+    let target_chat_id = caps
+        .get(3)
+        .and_then(|m| m.as_str().trim().parse::<i64>().ok());
+
+    let cleaned = re.replace_all(raw, "").trim().to_string();
+    (
+        cleaned,
+        Some(ContextPermissionRequest {
+            requested_count,
+            reason,
+            target_chat_id,
+        }),
+    )
+}
+
 /// Detects likely accidentally pasted API keys in group chats so we never buffer them and warn the user.
 pub fn looks_like_leaked_api_key(text: &str) -> bool {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
@@ -182,5 +271,23 @@ mod tests {
         assert!(!looks_like_leaked_api_key(
             "Let's discuss Plato's Republic tonight at 8pm!"
         ));
+    }
+
+    #[test]
+    fn extracts_and_strips_context_permission_markers() {
+        let raw = "I'd need to see the earlier messages to answer accurately.\n\n[[NEED_CONTEXT: 45 | Check the earlier debate on Postgres vs SQLite]]";
+        let (clean, req) = extract_context_request(raw);
+        assert_eq!(clean, "I'd need to see the earlier messages to answer accurately.");
+        let req = req.unwrap();
+        assert_eq!(req.requested_count, 45);
+        assert_eq!(req.reason, "Check the earlier debate on Postgres vs SQLite");
+        assert_eq!(req.target_chat_id, None);
+
+        let dm_raw = "That sounds like it was discussed in Roman Senate.\n[[NEED_CONTEXT: 30 | Check Friday dinner plans | -100123456]]";
+        let (clean2, req2) = extract_context_request(dm_raw);
+        assert_eq!(clean2, "That sounds like it was discussed in Roman Senate.");
+        let req2 = req2.unwrap();
+        assert_eq!(req2.requested_count, 30);
+        assert_eq!(req2.target_chat_id, Some(-100123456));
     }
 }

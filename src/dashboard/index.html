@@ -337,7 +337,7 @@
       }
       const body = rows.map((r) => {
         const who = r.user_username ? `${r.user_display} (@${r.user_username})` : r.user_display;
-        const chat = r.chat_title || (r.telegram_chat_id > 0 ? "Private DM" : String(r.telegram_chat_id));
+        const chat = r.chat_title || (r.telegram_chat_id === 0 ? "Inline Mode" : (r.telegram_chat_id > 0 ? "Private DM" : String(r.telegram_chat_id)));
         const pill = r.status === "ok"
           ? '<span class="pill pill-ok">ok</span>'
           : `<span class="pill pill-err">${esc(r.error_code || "err")}</span>`;

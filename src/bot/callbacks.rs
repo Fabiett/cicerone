@@ -1,7 +1,9 @@
+use crate::bot::context::handle_context_callback;
 use crate::bot::handlers::{
     decode_model_callback, execute_llm_for_user, execute_poll_action, format_user_display,
     resolve_style, send_html_reply, send_key_required_prompt, send_markdown_reply,
 };
+use crate::bot::inline::{decode_inline_id, fulfill_inline_generation};
 use crate::bot::AppState;
 use crate::format::escape_html;
 use crate::llm::{ChatTurn, LlmRequest, Role};
@@ -22,18 +24,77 @@ pub async fn handle_callback(
         return Ok(());
     };
 
+    let user_id = q.from.id.0 as i64;
+    let display_name = format_user_display(&q.from);
+
+    // Inline message fallback button (`in:{token}:{persona}:{mode}`) when `/setinlinefeedback` isn't enabled
+    if let Some(inline_msg_id) = q.inline_message_id.clone() {
+        if data.starts_with("in:") {
+            let Some((token, persona_key, mode)) = decode_inline_id(&data) else {
+                let _ = bot.answer_callback_query(q.id).await;
+                return Ok(());
+            };
+            let Some(pending) = state.inline_cache.get(&token).await else {
+                let _ = bot
+                    .answer_callback_query(q.id)
+                    .text("Inline request expired. Try typing @bot again.")
+                    .show_alert(true)
+                    .await;
+                return Ok(());
+            };
+            if user_id != pending.owner_uid
+                && !state.db.has_any_api_key(user_id).await.unwrap_or(false)
+            {
+                let _ = bot
+                    .answer_callback_query(q.id)
+                    .text("Only registered API key holders can trigger generation.")
+                    .show_alert(true)
+                    .await;
+                return Ok(());
+            }
+            let Ok(user) = state
+                .db
+                .upsert_user(user_id, q.from.username.as_deref(), &display_name)
+                .await
+            else {
+                let _ = bot.answer_callback_query(q.id).await;
+                return Ok(());
+            };
+            let _ = bot
+                .answer_callback_query(q.id)
+                .text("Generating answer…")
+                .await;
+            fulfill_inline_generation(
+                &bot,
+                &state,
+                &user,
+                &inline_msg_id,
+                &persona_key,
+                mode,
+                pending.tone,
+                &pending.query,
+            )
+            .await;
+            return Ok(());
+        }
+        let _ = bot.answer_callback_query(q.id).await;
+        return Ok(());
+    }
+
     let Some((chat_id, msg_id)) = q.regular_message().map(|m| (m.chat.id, m.id)) else {
         let _ = bot.answer_callback_query(q.id).await;
         return Ok(());
     };
 
-    let user_id = q.from.id.0 as i64;
-    let display_name = format_user_display(&q.from);
-
     if data == "watch:dismiss" {
         let _ = bot.answer_callback_query(q.id).text("Dismissed").await;
         let _ = bot.delete_message(chat_id, msg_id).await;
         return Ok(());
+    }
+
+    // Context permission approval / denial (`ctx:ok:<tok>`, `ctx:all:<tok>`, `ctx:no:<tok>`)
+    if data.starts_with("ctx:") {
+        return handle_context_callback(&bot, q, &state, chat_id, msg_id, &data).await;
     }
 
     // Continuous /chat inline stop button

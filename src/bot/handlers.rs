@@ -1,13 +1,17 @@
 use crate::bot::commands::{parse_command, Command};
+use crate::bot::context::{send_context_permission_prompt, PendingContextRequest};
 use crate::bot::AppState;
-use crate::db::{ChatRecord, DecryptedApiKey, NewUsageRecord, UserRecord, UserUsageReport};
+use crate::db::{
+    ChatRecord, DecryptedApiKey, NewUsageRecord, UserGroupSummary, UserRecord, UserUsageReport,
+};
 use crate::format::{escape_html, render_markdown_chunks};
 use crate::llm::{pricing, ChatTurn, LlmRequest, ModelInfo, Provider, Role};
 use crate::personas::{build_system_prompt, parse_inline_overrides, Persona, Tone};
 use crate::prompts::{
-    format_transcript, looks_like_leaked_api_key, PollSpec, DIRECTIVE_ASK_DM, DIRECTIVE_ASK_GROUP,
-    DIRECTIVE_CHAT_CONTINUOUS, DIRECTIVE_DEBATE, DIRECTIVE_FALLACY, DIRECTIVE_MEDIATE,
-    DIRECTIVE_POLL, DIRECTIVE_RECAP, DIRECTIVE_STEELMAN, DIRECTIVE_VERDICT,
+    dm_cross_group_permission_directive, extract_context_request, format_transcript,
+    group_context_permission_directive, looks_like_leaked_api_key, PollSpec, DIRECTIVE_ASK_DM,
+    DIRECTIVE_ASK_GROUP, DIRECTIVE_CHAT_CONTINUOUS, DIRECTIVE_DEBATE, DIRECTIVE_FALLACY,
+    DIRECTIVE_MEDIATE, DIRECTIVE_POLL, DIRECTIVE_RECAP, DIRECTIVE_STEELMAN, DIRECTIVE_VERDICT,
 };
 use crate::tension::evaluate_tension;
 use chrono::{Duration, Utc};
@@ -250,6 +254,9 @@ async fn dispatch_command(
         Command::Watch(args) => {
             handle_watch(bot, msg, state, user, chat, &args).await?;
         }
+        Command::Context(args) => {
+            handle_context(bot, msg, state, user, chat, &args).await?;
+        }
         Command::Ask(args) => {
             handle_ask(bot, msg, state, user, chat, &args).await?;
         }
@@ -299,8 +306,9 @@ async fn send_help(bot: &Bot, msg: &Message, state: &Arc<AppState>) -> ResponseR
          • <code>/setmodel</code> — browse live provider models &amp; tap to switch\n\
          • <code>/delkey &lt;provider|all&gt;</code> — delete stored encrypted keys\n\
          • <code>/status</code> — view your active setup &amp; chat settings\n\n\
-         <b>2. Q&amp;A, Continuous Chat &amp; Group Mediation</b>\n\
+         <b>2. Q&amp;A, Continuous Chat, Inline Mode &amp; Group Mediation</b>\n\
          • <code>/ask &lt;question&gt;</code> — one-shot answer (or <code>@{bot_user} &lt;question&gt;</code>)\n\
+         • <b>Inline anywhere:</b> type <code>@{bot_user} &lt;question&gt;</code> in <i>any</i> chat &amp; pick a voice card\n\
          • <code>/chat [message]</code> — start continuous conversation until <code>/stop</code>\n\
          • <code>/stop</code> — end continuous conversation mode\n\
          • <code>/mediate [focus]</code> — resolve a group conflict fairly\n\
@@ -314,6 +322,7 @@ async fn send_help(bot: &Bot, msg: &Message, state: &Arc<AppState>) -> ResponseR
          • <code>/style &lt;cicero|plato|aurelius|aristotle|machiavelli|neutral|custom ...&gt;</code>\n\
          • <code>/tone &lt;subtle|balanced|theatrical&gt;</code> <i>(or inline <code>--style plato</code>)</i>\n\
          • <code>/watch &lt;on [mins]|off|status&gt;</code> — opt-in tension detector (OFF by default)\n\
+         • <code>/context &lt;auto|ask|off|status&gt;</code> — ask permission before pulling group messages\n\
          • <code>/usage</code> · <code>/usage @user</code> · <code>/usage users [24h|7d|30d|all]</code>\n\
          • <code>/setbudget &lt;daily_tokens|off&gt;</code> — personal 24h token cap\n\
          • <code>/forget</code> — clear buffered history · <code>/ignoreme</code> — opt out of buffering"
@@ -598,12 +607,14 @@ async fn handle_status(
          • Persona: <b>{}</b>\n\
          • Tone: <code>{}</code>\n\
          • Continuous Chat (<code>/chat</code>): {chat_mode_str}\n\
+         • Group Context (<code>/context</code>): <code>{}</code>\n\
          • Tension Watch (<code>/watch</code>): {watch_str}",
         escape_html(&user.active_provider),
         escape_html(&user.active_model),
         if user.ignore_me != 0 { "ON" } else { "OFF" },
         escape_html(persona.display_name()),
-        escape_html(tone.as_str())
+        escape_html(tone.as_str()),
+        escape_html(&chat.context_mode)
     );
     send_html_reply(bot, msg.chat.id, Some(msg.id), &html, None).await
 }
@@ -1250,6 +1261,89 @@ async fn handle_watch(
     Ok(())
 }
 
+async fn handle_context(
+    bot: &Bot,
+    msg: &Message,
+    state: &Arc<AppState>,
+    user: &UserRecord,
+    chat: &ChatRecord,
+    args: &str,
+) -> ResponseResult<()> {
+    if !ensure_has_key(bot, msg, state, user).await? {
+        return Ok(());
+    }
+
+    let arg = args.trim().to_lowercase();
+    if arg.is_empty() || arg == "status" {
+        let html = format!(
+            "🔐 <b>Group Context Mode:</b> <code>{}</code>\n\n\
+             <b>Available modes</b>\n\
+             • <code>auto</code> — Automatically include recent group messages (and ask permission if even deeper history is needed)\n\
+             • <code>ask</code> — Start minimal and ask your permission with inline buttons whenever group messages look relevant (also lets DM ask to read groups you belong to!)\n\
+             • <code>off</code> — Never include or request group context on <code>/ask</code> &amp; <code>/chat</code>\n\n\
+             Usage: <code>/context ask</code> · <code>/context auto</code> · <code>/context off</code>",
+            escape_html(&chat.context_mode)
+        );
+        send_html_reply(bot, msg.chat.id, Some(msg.id), &html, None).await?;
+        return Ok(());
+    }
+
+    let mode = match arg.as_str() {
+        "auto" | "on" | "default" => "auto",
+        "ask" | "prompt" | "permission" | "consent" => "ask",
+        "off" | "none" | "disable" => "off",
+        _ => {
+            send_html_reply(
+                bot,
+                msg.chat.id,
+                Some(msg.id),
+                "Invalid context mode. Choose: <code>auto</code>, <code>ask</code>, or <code>off</code>.",
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    if let Err(err) = state
+        .db
+        .set_chat_context_mode(chat.telegram_chat_id, mode)
+        .await
+    {
+        tracing::error!(error = %err, "Failed to update context mode");
+        send_html_reply(
+            bot,
+            msg.chat.id,
+            Some(msg.id),
+            "❌ Failed to update context mode.",
+            None,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let desc = match mode {
+        "ask" => {
+            if msg.chat.is_private() {
+                "Cicerone will ask your permission via inline buttons before reading messages from any group you participate in."
+            } else {
+                "Cicerone will start minimal on <code>/ask</code> and <code>/chat</code>, and ask your permission with inline buttons whenever group messages look relevant."
+            }
+        }
+        "off" => "Cicerone will not attach or request group context on <code>/ask</code> and <code>/chat</code>.",
+        _ => "Cicerone will include recent group messages automatically (and still ask permission if deeper history is needed).",
+    };
+
+    send_html_reply(
+        bot,
+        msg.chat.id,
+        Some(msg.id),
+        &format!("🔐 Group context mode set to <code>{mode}</code>.\n{desc}"),
+        None,
+    )
+    .await
+}
+
 async fn handle_chat_command(
     bot: &Bot,
     msg: &Message,
@@ -1732,7 +1826,7 @@ fn format_user_usage_report_html(report: &UserUsageReport, dashboard_url: Option
 }
 
 /// Strictly one-shot Q&A (`/ask <question>` or `@mention`).
-/// Does NOT load or persist multi-turn DM session history.
+/// Respects `chat.context_mode` (`auto`, `ask`, `off`) and supports permission-based context expansion.
 async fn handle_ask(
     bot: &Bot,
     msg: &Message,
@@ -1756,40 +1850,101 @@ async fn handle_ask(
 
     let (persona, tone) = resolve_style(chat, overrides.persona, overrides.tone);
     let is_private = msg.chat.is_private();
+    let ctx_mode = chat.context_mode.as_str();
 
-    let (directive, prompt_content) = if is_private {
-        // One-shot stateless DM answer
+    let mut dm_groups: Vec<UserGroupSummary> = Vec::new();
+    let mut group_total_buffered: i64 = 0;
+
+    let (base_directive, addendum, prompt_content) = if is_private {
         let reply_snippet = msg
             .reply_to_message()
             .and_then(|r| r.text().or_else(|| r.caption()))
             .map(|t| format!("QUOTED MESSAGE:\n\"{t}\"\n\n"))
             .unwrap_or_default();
+
+        let addendum = if ctx_mode == "ask" {
+            dm_groups = state
+                .db
+                .list_user_known_groups(user.telegram_user_id, state.config.buffer_max_age_hours)
+                .await
+                .unwrap_or_default();
+            dm_cross_group_permission_directive(&dm_groups)
+        } else {
+            String::new()
+        };
+
         (
             DIRECTIVE_ASK_DM,
+            addendum,
             format!("{reply_snippet}{}", overrides.cleaned_text),
         )
     } else {
-        let recent = state
-            .db
-            .get_recent_messages(chat.telegram_chat_id, 30, state.config.buffer_max_age_hours)
-            .await
-            .unwrap_or_default();
-        let transcript = format_transcript(&recent);
         let reply_snippet = msg
             .reply_to_message()
             .and_then(|r| r.text().or_else(|| r.caption()))
             .map(|t| format!("\nReplied-to message: \"{t}\"\n"))
             .unwrap_or_default();
 
-        let prompt = format!(
-            "RECENT GROUP TRANSCRIPT:\n{transcript}\n{reply_snippet}\nSINGLE QUESTION (from {}):\n{}",
-            user.display_name, overrides.cleaned_text
-        );
-        (DIRECTIVE_ASK_GROUP, prompt)
+        group_total_buffered = state
+            .db
+            .count_buffered_messages(chat.telegram_chat_id, state.config.buffer_max_age_hours)
+            .await
+            .unwrap_or(0);
+
+        match ctx_mode {
+            "off" => (
+                DIRECTIVE_ASK_GROUP,
+                String::new(),
+                format!(
+                    "{reply_snippet}SINGLE QUESTION (from {}):\n{}",
+                    user.display_name, overrides.cleaned_text
+                ),
+            ),
+            "ask" => {
+                // Start with zero group transcript; let LLM request permission if relevant
+                let addendum = if group_total_buffered > 0 {
+                    group_context_permission_directive(0, group_total_buffered)
+                } else {
+                    String::new()
+                };
+                (
+                    DIRECTIVE_ASK_GROUP,
+                    addendum,
+                    format!(
+                        "{reply_snippet}SINGLE QUESTION (from {}):\n{}",
+                        user.display_name, overrides.cleaned_text
+                    ),
+                )
+            }
+            _ => {
+                // `auto`: include last 30 msgs, and offer permission prompt if deeper buffer exists
+                let recent = state
+                    .db
+                    .get_recent_messages(
+                        chat.telegram_chat_id,
+                        30,
+                        state.config.buffer_max_age_hours,
+                    )
+                    .await
+                    .unwrap_or_default();
+                let addendum = if group_total_buffered > recent.len() as i64 {
+                    group_context_permission_directive(recent.len(), group_total_buffered)
+                } else {
+                    String::new()
+                };
+                let transcript = format_transcript(&recent);
+                let prompt = format!(
+                    "RECENT GROUP TRANSCRIPT:\n{transcript}\n{reply_snippet}\nSINGLE QUESTION (from {}):\n{}",
+                    user.display_name, overrides.cleaned_text
+                );
+                (DIRECTIVE_ASK_GROUP, addendum, prompt)
+            }
+        }
     };
 
+    let full_directive = format!("{base_directive}{addendum}");
     let req = LlmRequest {
-        system_prompt: build_system_prompt(&persona, tone, directive),
+        system_prompt: build_system_prompt(&persona, tone, &full_directive),
         messages: vec![ChatTurn {
             role: Role::User,
             content: prompt_content,
@@ -1811,7 +1966,29 @@ async fn handle_ask(
     )
     .await?
     {
-        send_markdown_reply(bot, msg.chat.id, Some(msg.id), &reply_body).await?;
+        let (visible, maybe_ctx_req) = extract_context_request(&reply_body);
+        if !visible.is_empty() {
+            send_markdown_reply(bot, msg.chat.id, Some(msg.id), &visible).await?;
+        }
+        if let Some(ctx_req) = maybe_ctx_req {
+            maybe_prompt_for_context(
+                bot,
+                msg,
+                state,
+                user,
+                chat,
+                is_private,
+                &dm_groups,
+                group_total_buffered,
+                "/ask",
+                base_directive,
+                persona,
+                tone,
+                &overrides.cleaned_text,
+                ctx_req,
+            )
+            .await?;
+        }
     }
 
     Ok(())
@@ -1835,8 +2012,12 @@ async fn handle_continuous_chat_turn(
 
     let (persona, tone) = resolve_style(chat, overrides.persona, overrides.tone);
     let is_private = msg.chat.is_private();
+    let ctx_mode = chat.context_mode.as_str();
 
-    let turns = if is_private {
+    let mut dm_groups: Vec<UserGroupSummary> = Vec::new();
+    let mut group_total_buffered: i64 = 0;
+
+    let (addendum, turns) = if is_private {
         let recent = state
             .db
             .get_recent_messages(chat.telegram_chat_id, 20, state.config.buffer_max_age_hours)
@@ -1863,25 +2044,93 @@ async fn handle_continuous_chat_turn(
                 content: user_text.clone(),
             });
         }
-        turns
+        let addendum = if ctx_mode == "ask" {
+            dm_groups = state
+                .db
+                .list_user_known_groups(user.telegram_user_id, state.config.buffer_max_age_hours)
+                .await
+                .unwrap_or_default();
+            dm_cross_group_permission_directive(&dm_groups)
+        } else {
+            String::new()
+        };
+        (addendum, turns)
     } else {
-        let recent = state
+        group_total_buffered = state
             .db
-            .get_recent_messages(chat.telegram_chat_id, 30, state.config.buffer_max_age_hours)
+            .count_buffered_messages(chat.telegram_chat_id, state.config.buffer_max_age_hours)
             .await
-            .unwrap_or_default();
-        let transcript = format_transcript(&recent);
-        vec![ChatTurn {
-            role: Role::User,
-            content: format!(
-                "RECENT CONVERSATION TRANSCRIPT:\n{transcript}\n\nLATEST MESSAGE (from {}):\n{user_text}",
-                user.display_name
+            .unwrap_or(0);
+
+        match ctx_mode {
+            "off" => (
+                String::new(),
+                vec![ChatTurn {
+                    role: Role::User,
+                    content: format!("LATEST MESSAGE (from {}):\n{user_text}", user.display_name),
+                }],
             ),
-        }]
+            "ask" => {
+                // Minimal window (last 6 messages) so ongoing chat feels smooth without dumping full group history
+                let recent = state
+                    .db
+                    .get_recent_messages(
+                        chat.telegram_chat_id,
+                        6,
+                        state.config.buffer_max_age_hours,
+                    )
+                    .await
+                    .unwrap_or_default();
+                let addendum = if group_total_buffered > recent.len() as i64 {
+                    group_context_permission_directive(recent.len(), group_total_buffered)
+                } else {
+                    String::new()
+                };
+                let transcript = format_transcript(&recent);
+                (
+                    addendum,
+                    vec![ChatTurn {
+                        role: Role::User,
+                        content: format!(
+                            "RECENT TURNS:\n{transcript}\n\nLATEST MESSAGE (from {}):\n{user_text}",
+                            user.display_name
+                        ),
+                    }],
+                )
+            }
+            _ => {
+                let recent = state
+                    .db
+                    .get_recent_messages(
+                        chat.telegram_chat_id,
+                        30,
+                        state.config.buffer_max_age_hours,
+                    )
+                    .await
+                    .unwrap_or_default();
+                let addendum = if group_total_buffered > recent.len() as i64 {
+                    group_context_permission_directive(recent.len(), group_total_buffered)
+                } else {
+                    String::new()
+                };
+                let transcript = format_transcript(&recent);
+                (
+                    addendum,
+                    vec![ChatTurn {
+                        role: Role::User,
+                        content: format!(
+                            "RECENT CONVERSATION TRANSCRIPT:\n{transcript}\n\nLATEST MESSAGE (from {}):\n{user_text}",
+                            user.display_name
+                        ),
+                    }],
+                )
+            }
+        }
     };
 
+    let full_directive = format!("{DIRECTIVE_CHAT_CONTINUOUS}{addendum}");
     let req = LlmRequest {
-        system_prompt: build_system_prompt(&persona, tone, DIRECTIVE_CHAT_CONTINUOUS),
+        system_prompt: build_system_prompt(&persona, tone, &full_directive),
         messages: turns,
         temperature: 0.7,
         max_output_tokens: 1500,
@@ -1900,28 +2149,109 @@ async fn handle_continuous_chat_turn(
     )
     .await?
     {
-        send_markdown_reply(bot, msg.chat.id, Some(msg.id), &reply_body).await?;
-        let _ = state
-            .db
-            .push_buffered_message(
-                chat.telegram_chat_id,
-                0,
-                state.bot_id.0 as i64,
-                "Cicerone",
-                Some(&state.bot_username),
-                Some(msg.id.0 as i64),
-                &reply_body,
-                if is_private {
-                    40
-                } else {
-                    chat.max_buffer_messages
-                },
-                state.config.buffer_max_age_hours,
+        let (visible, maybe_ctx_req) = extract_context_request(&reply_body);
+        if !visible.is_empty() {
+            send_markdown_reply(bot, msg.chat.id, Some(msg.id), &visible).await?;
+            let _ = state
+                .db
+                .push_buffered_message(
+                    chat.telegram_chat_id,
+                    0,
+                    state.bot_id.0 as i64,
+                    "Cicerone",
+                    Some(&state.bot_username),
+                    Some(msg.id.0 as i64),
+                    &visible,
+                    if is_private {
+                        40
+                    } else {
+                        chat.max_buffer_messages
+                    },
+                    state.config.buffer_max_age_hours,
+                )
+                .await;
+        }
+        if let Some(ctx_req) = maybe_ctx_req {
+            maybe_prompt_for_context(
+                bot,
+                msg,
+                state,
+                user,
+                chat,
+                is_private,
+                &dm_groups,
+                group_total_buffered,
+                "/chat",
+                DIRECTIVE_CHAT_CONTINUOUS,
+                persona,
+                tone,
+                &user_text,
+                ctx_req,
             )
-            .await;
+            .await?;
+        }
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn maybe_prompt_for_context(
+    bot: &Bot,
+    msg: &Message,
+    state: &Arc<AppState>,
+    user: &UserRecord,
+    chat: &ChatRecord,
+    is_private: bool,
+    dm_groups: &[UserGroupSummary],
+    group_total_buffered: i64,
+    command: &str,
+    base_directive: &str,
+    persona: Persona,
+    tone: Tone,
+    user_question: &str,
+    ctx_req: crate::prompts::ContextPermissionRequest,
+) -> ResponseResult<()> {
+    let resolved: Option<(i64, String, i64)> = if is_private {
+        // Strictly allow only groups returned by `list_user_known_groups`
+        ctx_req.target_chat_id.and_then(|target| {
+            dm_groups
+                .iter()
+                .find(|g| g.telegram_chat_id == target)
+                .map(|g| (g.telegram_chat_id, g.title.clone(), g.buffered_count))
+        })
+    } else if group_total_buffered > 0 {
+        let title = chat
+            .title
+            .clone()
+            .unwrap_or_else(|| "this group".to_string());
+        Some((chat.telegram_chat_id, title, group_total_buffered))
+    } else {
+        None
+    };
+
+    let Some((source_chat_id, source_chat_title, available_count)) = resolved else {
+        return Ok(());
+    };
+
+    let pending = PendingContextRequest {
+        owner_uid: user.telegram_user_id,
+        reply_chat_id: chat.telegram_chat_id,
+        reply_to_msg_id: Some(msg.id),
+        source_chat_id,
+        source_chat_title,
+        requested_count: ctx_req.requested_count.min(available_count).max(1),
+        available_count,
+        command: command.to_string(),
+        directive: base_directive.to_string(),
+        persona,
+        tone,
+        user_question: user_question.to_string(),
+        reason: ctx_req.reason,
+        created_at: Instant::now(),
+    };
+
+    send_context_permission_prompt(bot, state, pending).await
 }
 
 #[allow(clippy::too_many_arguments)]

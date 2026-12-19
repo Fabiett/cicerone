@@ -1,4 +1,6 @@
 use anyhow::Result;
+use cicerone::bot::context::ContextConsentCache;
+use cicerone::bot::inline::InlineCache;
 use cicerone::bot::{run_bot, AppState};
 use cicerone::config::{Config, LogFormat};
 use cicerone::crypto::KeyCipher;
@@ -43,6 +45,8 @@ async fn main() -> Result<()> {
         db: db.clone(),
         llm,
         rate_limiter,
+        inline_cache: InlineCache::new(),
+        context_cache: ContextConsentCache::new(),
         bot_username,
         bot_id,
         started_at,

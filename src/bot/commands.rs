@@ -22,6 +22,7 @@ pub enum Command {
     Fallacy(String),
     Poll(String),
     Watch(String),
+    Context(String),
     Usage(String),
     SetBudget(String),
     Forget,
@@ -72,6 +73,7 @@ pub fn parse_command(text: &str, bot_username: &str) -> Option<Command> {
         "fallacy" | "fallacies" => Some(Command::Fallacy(args)),
         "poll" => Some(Command::Poll(args)),
         "watch" => Some(Command::Watch(args)),
+        "context" | "ctx" => Some(Command::Context(args)),
         "usage" | "tokens" => Some(Command::Usage(args)),
         "setbudget" => Some(Command::SetBudget(args)),
         "forget" => Some(Command::Forget),
@@ -95,6 +97,7 @@ pub async fn register_bot_commands(bot: &Bot) -> ResponseResult<()> {
         BotCommand::new("style", "Set rhetorical persona (cicero, plato, aurelius...)"),
         BotCommand::new("tone", "Set persona intensity (subtle, balanced, theatrical)"),
         BotCommand::new("watch", "Toggle opt-in tension detector (off by default)"),
+        BotCommand::new("context", "Control group context permission (auto, ask, off)"),
         BotCommand::new("usage", "View token usage (yours, @user, or users)"),
         BotCommand::new("setmodel", "Browse live provider models & switch active model"),
         BotCommand::new("status", "Show your active provider, model & settings"),
@@ -128,6 +131,10 @@ mod tests {
             Some(Command::Chat("Let's brainstorm".into()))
         );
         assert_eq!(parse_command("/stop", "cicerone_bot"), Some(Command::Stop));
+        assert_eq!(
+            parse_command("/context ask", "cicerone_bot"),
+            Some(Command::Context("ask".into()))
+        );
         assert_eq!(
             parse_command("/ask@other_bot hello", "cicerone_bot"),
             None
